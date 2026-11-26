@@ -1,0 +1,4 @@
+[submodule "external/iree"]
+	path = external/iree
+	url = https://github.com/Luc16/iree.git
+	branch = ukr

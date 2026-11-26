@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="960" height="440" fill="#ffffff"/>
+
+  <!-- Packed LHS: M1 panels, each K1 x M0 -->
+  <text x="30" y="34" font-size="15" font-weight="bold">Packed LHS  [M1][K1][M0]</text>
+  <g stroke="#666">
+    <rect x="30" y="50" width="180" height="40" fill="#fde9a8"/>
+    <rect x="30" y="90" width="180" height="40" fill="#f4f4f4"/>
+    <rect x="30" y="130" width="180" height="40" fill="#f4f4f4"/>
+    <rect x="30" y="170" width="180" height="40" fill="#f4f4f4"/>
+  </g>
+  <text x="30" y="230" font-size="12.5" fill="#444">panel i: K1 steps × M0 floats, contiguous</text>
+
+  <!-- Packed RHS -->
+  <text x="370" y="34" font-size="15" font-weight="bold">Packed RHS  [N1][K1][N0]</text>
+  <g stroke="#666">
+    <rect x="370" y="50" width="45" height="160" fill="#f4f4f4"/>
+    <rect x="415" y="50" width="45" height="160" fill="#a8d8f0"/>
+    <rect x="460" y="50" width="45" height="160" fill="#f4f4f4"/>
+    <rect x="505" y="50" width="45" height="160" fill="#f4f4f4"/>
+    <rect x="550" y="50" width="45" height="160" fill="#f4f4f4"/>
+  </g>
+  <text x="370" y="230" font-size="12.5" fill="#444">panel j: K1 steps × N0 floats, contiguous</text>
+
+  <!-- Output tiles -->
+  <text x="680" y="34" font-size="15" font-weight="bold">Output  [M1][N1][M0][N0]</text>
+  <g stroke="#666" fill="#f4f4f4">
+    <rect x="680" y="50" width="50" height="40"/><rect x="730" y="50" width="50" height="40" fill="#9be39b"/><rect x="780" y="50" width="50" height="40"/><rect x="830" y="50" width="50" height="40"/><rect x="880" y="50" width="50" height="40"/>
+    <rect x="680" y="90" width="50" height="40"/><rect x="730" y="90" width="50" height="40"/><rect x="780" y="90" width="50" height="40"/><rect x="830" y="90" width="50" height="40"/><rect x="880" y="90" width="50" height="40"/>
+    <rect x="680" y="130" width="50" height="40"/><rect x="730" y="130" width="50" height="40"/><rect x="780" y="130" width="50" height="40"/><rect x="830" y="130" width="50" height="40"/><rect x="880" y="130" width="50" height="40"/>
+    <rect x="680" y="170" width="50" height="40"/><rect x="730" y="170" width="50" height="40"/><rect x="780" y="170" width="50" height="40"/><rect x="830" y="170" width="50" height="40"/><rect x="880" y="170" width="50" height="40"/>
+  </g>
+  <text x="680" y="230" font-size="12.5" fill="#444">each tile: M0×N0 row-major, contiguous</text>
+
+  <!-- Pseudocode -->
+  <rect x="30" y="262" width="900" height="160" rx="8" fill="#f7f7fb" stroke="#bbb"/>
+  <g font-family="Menlo, monospace" font-size="14">
+    <text x="50" y="292">for i in 0..M1:</text><text x="380" y="292" fill="#888"># rows of tiles (this workgroup's block)</text>
+    <text x="68" y="316">for j in 0..N1:</text><text x="380" y="316" fill="#888"># columns of tiles</text>
+    <text x="86" y="340">tile_func(out[i][j], <tspan fill="#b8860b">lhs_panel[i]</tspan>, <tspan fill="#2a7fb0">rhs_panel[j]</tspan>, params)</text>
+    <text x="86" y="364" fill="#888"># inside tile_func: for k in 0..K1: acc += outer(lhs[k][0:M0], rhs[k][0:N0])</text>
+    <text x="86" y="388" fill="#888"># ACCUMULATE flag set: acc starts from out[i][j], else from 0</text>
+    <text x="86" y="410" fill="#2d6a2d"># ukr-mlir replaces tile_func (stage 1) and adds new M0×N0 (stage 2)</text>
+  </g>
+</svg>

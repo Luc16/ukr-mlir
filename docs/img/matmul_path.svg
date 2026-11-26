@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="900" viewBox="0 0 960 900" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="960" height="900" fill="#ffffff"/>
+
+  <!-- Phase bands -->
+  <rect x="20" y="20" width="620" height="560" rx="10" fill="#eef3fb" stroke="#9db3d9"/>
+  <text x="36" y="46" font-size="16" font-weight="bold" fill="#2b4a80">Compile time: iree-compile</text>
+  <rect x="20" y="600" width="620" height="280" rx="10" fill="#eef8ee" stroke="#9fcf9f"/>
+  <text x="36" y="626" font-size="16" font-weight="bold" fill="#2d6a2d">Run time: iree-run-module / iree-benchmark-module</text>
+
+  <!-- Compile-time boxes -->
+  <g font-size="14">
+    <rect x="60" y="62" width="540" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="76" y="86" font-weight="bold">linalg.matmul  (input MLIR)</text>
+    <text x="76" y="106" fill="#444">tensor&lt;MxK&gt; × tensor&lt;KxN&gt; → tensor&lt;MxN&gt;, f32</text>
+
+    <rect x="60" y="140" width="540" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="76" y="164" font-weight="bold">SetEncoding  (GlobalOptimization or DispatchCreation)</text>
+    <text x="76" y="184" fill="#444">tags LHS / RHS / ACC with an encoding: "role in a matmul"</text>
+
+    <rect x="60" y="218" width="540" height="76" rx="6" fill="#fff" stroke="#d9822b" stroke-width="2.5"/>
+    <text x="76" y="242" font-weight="bold">MaterializeEncoding  (Codegen, CPU)</text>
+    <text x="76" y="262" fill="#444">picks ONE tile M0×N0×K0 per matmul:</text>
+    <text x="76" y="282" fill="#444" font-family="Menlo, monospace" font-size="12.5">enumerateMatmulTile&lt;Arch&gt;() → chooseMatmulTile()</text>
+
+    <rect x="60" y="316" width="540" height="76" rx="6" fill="#fff" stroke="#555"/>
+    <text x="76" y="340" font-weight="bold">3 dispatches (separate executables)</text>
+    <text x="76" y="360" fill="#444" font-family="Menlo, monospace" font-size="12.5">linalg.pack(LHS)  linalg.pack(RHS)</text>
+    <text x="76" y="380" fill="#444" font-family="Menlo, monospace" font-size="12.5">linalg.mmt4d      linalg.unpack(OUT)</text>
+
+    <rect x="60" y="414" width="540" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="76" y="438" font-weight="bold">CPULowerToUKernels  (--iree-llvmcpu-enable-ukernels=mmt4d)</text>
+    <text x="76" y="458" fill="#444">linalg.mmt4d on a workgroup's block → call @iree_uk_mmt4d(params)</text>
+
+    <rect x="60" y="492" width="540" height="76" rx="6" fill="#fff" stroke="#2b8a3e" stroke-width="2.5"/>
+    <text x="76" y="516" font-weight="bold">LLVMCPU target: link ukernel bitcode, inline, codegen</text>
+    <text x="76" y="536" fill="#444">ukernel_bitcode_&lt;arch&gt;.bc is embedded inside iree-compile</text>
+    <text x="76" y="556" fill="#444">→ .vmfb module containing the dispatch machine code</text>
+  </g>
+
+  <!-- Run-time boxes -->
+  <g font-size="14">
+    <rect x="60" y="640" width="540" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="76" y="664" font-weight="bold">HAL local-sync / local-task driver</text>
+    <text x="76" y="684" fill="#444">runs each dispatch; workgroups split the M1×N1 tile grid</text>
+
+    <rect x="60" y="718" width="540" height="56" rx="6" fill="#fff" stroke="#2b8a3e" stroke-width="2.5"/>
+    <text x="76" y="742" font-weight="bold" font-family="Menlo, monospace" font-size="13">iree_uk_mmt4d_select_tile_func_arch()</text>
+    <text x="76" y="762" fill="#444">matches (type, M0, N0, K0, CPU features) → tile function</text>
+
+    <rect x="60" y="796" width="540" height="64" rx="6" fill="#fff" stroke="#555"/>
+    <text x="76" y="820" font-weight="bold" font-family="Menlo, monospace" font-size="13">iree_uk_mmt4d_using_tile_func()</text>
+    <text x="76" y="840" fill="#444">loops over M1×N1 tiles, calls tile_func(out, lhs, rhs, params)</text>
+    <text x="76" y="856" fill="#444" font-size="12">(this loop is what test/iree_tile_bench.c copies)</text>
+  </g>
+
+  <!-- Arrows -->
+  <g stroke="#555" stroke-width="1.6" marker-end="url(#arr)">
+    <line x1="330" y1="118" x2="330" y2="138"/>
+    <line x1="330" y1="196" x2="330" y2="216"/>
+    <line x1="330" y1="294" x2="330" y2="314"/>
+    <line x1="330" y1="392" x2="330" y2="412"/>
+    <line x1="330" y1="470" x2="330" y2="490"/>
+    <line x1="330" y1="568" x2="330" y2="638"/>
+    <line x1="330" y1="696" x2="330" y2="716"/>
+    <line x1="330" y1="774" x2="330" y2="794"/>
+  </g>
+
+  <!-- Stage callouts -->
+  <g font-size="13.5">
+    <rect x="670" y="214" width="270" height="88" rx="8" fill="#fdf0e3" stroke="#d9822b" stroke-width="2"/>
+    <text x="684" y="238" font-weight="bold" fill="#a85a12">STAGE 2 changes this</text>
+    <text x="684" y="258" fill="#333">add 8×12, 6×16, 12×32 and</text>
+    <text x="684" y="276" fill="#333">exact narrow tiles (3/5/6/7 rows)</text>
+    <text x="684" y="294" fill="#333">CPUEncodingExternalModels.cpp</text>
+    <line x1="670" y1="256" x2="604" y2="256" stroke="#d9822b" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr)"/>
+
+    <rect x="670" y="488" width="270" height="88" rx="8" fill="#e6f4ea" stroke="#2b8a3e" stroke-width="2"/>
+    <text x="684" y="512" font-weight="bold" fill="#1f6b30">STAGE 1 changes this</text>
+    <text x="684" y="532" fill="#333">ukr .ll kernels linked into the</text>
+    <text x="684" y="550" fill="#333">ukernel bitcode, selected instead</text>
+    <text x="684" y="568" fill="#333">of IREE's hand-written tiles</text>
+    <line x1="670" y1="530" x2="604" y2="530" stroke="#2b8a3e" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr)"/>
+    <line x1="805" y1="576" x2="805" y2="746" stroke="#2b8a3e" stroke-width="2" stroke-dasharray="5,4"/>
+    <line x1="805" y1="746" x2="604" y2="746" stroke="#2b8a3e" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr)"/>
+  </g>
+</svg>

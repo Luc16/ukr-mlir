@@ -124,46 +124,14 @@ IREE_OBJ="$BUILD_DIR/iree_${IREE_FILE%.c}.o"
 clang $CFLAGS $IREE_CFLAGS $INCLUDES -c "$UK_SRC/arch/$IREE_ARCH/$IREE_FILE" -o "$IREE_OBJ"
 
 # -------------------------------------------------------------------
-# ukr-mlir kernels (same lowering as blis_ukernel_generator.sh, plus -inline so
-# the bare-pointer entry absorbs the kernel and its memref descriptors)
+# ukr-mlir kernels (lowering shared with gen_iree_ukr.sh)
 # -------------------------------------------------------------------
+source scripts/ukr_lower.sh
+
 generate_ukr () {
     local NAME=$1 MR=$2 NR=$3; shift 3
     local D="$BUILD_DIR/$NAME"
-    python3 scripts/blis_ukernel_generator.py $MR $NR f32 $ARCH row f32 --name=$NAME "$@" > $D.mlir
-    ./build/bin/transform-opt \
-        -transform=test/ukernel_transform.mlir \
-        --is-rvv=false \
-        --vec-len=$VEC_LEN \
-        --num-vecs=$NUM_VECS \
-        --fma-units=$FMA_UNITS \
-        --fma-latency=$FMA_LATENCY \
-        $D.mlir > ${D}_transformed.mlir
-    ${LLVM_BIN}mlir-opt \
-        -inline \
-        -canonicalize \
-        -one-shot-bufferize="bufferize-function-boundaries" \
-        -convert-linalg-to-loops \
-        -lower-vector-multi-reduction \
-        -convert-vector-to-scf \
-        -convert-vector-to-llvm \
-        -convert-scf-to-cf \
-        -expand-strided-metadata \
-        -cse \
-        -loop-invariant-code-motion \
-        -memref-expand \
-        -normalize-memrefs \
-        -lower-affine \
-        -convert-math-to-llvm \
-        -convert-arith-to-llvm \
-        -convert-cf-to-llvm \
-        -convert-ub-to-llvm \
-        -finalize-memref-to-llvm \
-        -convert-func-to-llvm \
-        -reconcile-unrealized-casts \
-        -canonicalize \
-        ${D}_transformed.mlir > ${D}_lowered.mlir
-    ${LLVM_BIN}mlir-translate -mlir-to-llvmir ${D}_lowered.mlir > $D.ll
+    ukr_generate_ll $D $MR $NR "$@"
     ${LLVM_BIN}llc -O3 -mcpu=$CPU -filetype=obj $D.ll -o $D.o
 }
 

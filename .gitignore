@@ -5,6 +5,7 @@ tmp/
 build/
 .cache/
 compile_commands.json
-external/
+external/*
+!external/iree
 .DS_Store
 
