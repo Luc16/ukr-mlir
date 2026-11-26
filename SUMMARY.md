@@ -331,7 +331,7 @@ Two stages, so the K-split effect and the shape effect stay separate.
 
 **Stage 1: IREE's tile shapes, ukr tile functions.** Only the ukernel bitcode changes. The encoding and pack/unpack stay as they are in IREE.
 
-Status 2026-11-26: **arm64 is done and working** (uncommitted in the fork). x86 is next.
+Status 2026-11-26: **arm64 is done and working** (fork commit `e933af63f`). x86 is next.
 
 How it is built:
 - **Kernels:** `scripts/gen_iree_ukr.sh -I <isa>` generates `ukr_<isa>_<M0>x<N0>_b{0,1}.ll` (bare entry, beta = 0 and beta = 1, K-split from the machine model) into `arch/<arch>/ukr/` in the fork.
@@ -351,7 +351,7 @@ How it is built:
 - **Rebuild after regenerating kernels:** `cmake --build external/iree-build --target iree-compile` (about 45 s). `llvm-link` warns that the `.ll` files have no data layout; this is harmless.
 
 Verified on the M4:
-- **Correct:** `scripts/iree_bench.py -c B,C` is correct for M = 1, 2, 3, 4, 8 (N = K = 1024) and for 256³. Accumulating into an existing output (beta = 1) is correct for M = 1, 3 and 8.
+- **Correct:** `scripts/iree_bench.py -c B,C` is correct for M = 1, 2, 3, 4, 8 (N = K = 1024) and for 256³. A matmul into an existing output is also correct for M = 1, 3 and 8, but it does **not** exercise the b1 kernels: IREE lowers `outs(%c)` as fill + mmt4d (b0) + a separate `arith.addf` of C, so only b0 is linked. The b1 kernels were checked directly with a standalone test (see stage 2).
 - **ukr is the code that runs:** in the dump for M = 1, the ukr kernel is linked and the dispatch has 16 `fmla` (the K-split) vs 2 for B.
 - **First timings** (1 thread, f32, 10 reps; these include packing B on every call):
 
@@ -390,16 +390,62 @@ Remaining stage 1 steps:
 2. **Prepack B: done** (above). Still to do: time the mmt4d dispatch alone, using the `*_benchmark.mlir` files that `--iree-hal-dump-executable-files-to` writes. This gives the pack share directly.
 3. **Measure** small static M (1–4, plus 5–8 on AVX-512) with realistic K and N, the square sweep and the ResNet50 IM2ROW shapes. Repeat runs as for the tile-level results.
 
-**Stage 2: new tile shapes.** This changes the encoding, so pack/unpack change too.
-1. **Add the tiles to the encoding.** Put 8×12 (arm64), 6×16 (AVX2), 12×32 (AVX-512) and the exact narrow tiles (3, 5, 6 and 7 rows; today M = 3 is padded to 4 rows and M = 5–7 to 8) into `enumerateMatmulTileArm64` / `enumerateMatmulTileX86_64` in `compiler/src/iree/compiler/Codegen/ExternalInterfaces/CPUEncodingExternalModels.cpp`.
-2. **Add the matching tile functions**, as in stage 1, steps 1–3.
-3. **Watch pack/unpack cost.** Pack and unpack have fast paths only for some shapes (`pack_<arch>_*.c`, `unpack_<arch>_*.c`). A new M0 or N0 falls back to the generic path.
-   - Measure the pack/unpack share with Tracy (`scripts/build_iree.sh -T`) before and after.
-   - Write fast paths only if the share matters.
-4. **Measure** as in stage 1, on the M4, Coffee Lake and Cascade Lake. Going by the tile-level results, x86 should gain the most:
-   - AVX2: 1.2–1.35×
-   - AVX-512: 1.4–1.6×
-   - M4: 1.06–1.10×
+**Stage 2: new tile shapes.** This changes the encoding, so the pack/unpack layout changes too.
+
+Status 2026-11-26: **arm64 is done and working** (uncommitted in the fork). x86 waits for x86 stage 1.
+
+How it is built:
+- **Flag:** `iree-compile --iree-llvmcpu-ukr-tile-shapes` (config **C2** in `iree_bench.py` / `iree_run_one.py`). It implies `--iree-llvmcpu-ukr-tiles`, so C2 links the same `_ukr` bitcode as C and differs only in the tile choice. Both flags now live in `compiler/src/iree/compiler/Codegen/Utils/CPUUtils.cpp` (`isUkrTilesEnabled()`, `isUkrTileShapesEnabled()`), because the encoding resolver and the bitcode loader (`UKernel.cpp`) both need them.
+- **Tile choice:** `chooseUkrMatmulTile` in `Codegen/ExternalInterfaces/CPUEncodingExternalModels.cpp`, called from `getMmt4dEncodingInfo` before IREE's `chooseMatmulTile`. Only for arm64 f32×f32→f32 without scalable vectorization; everything else keeps IREE's choice.
+  - Narrow dimension n = 1–7 (the real static size, not rounded up to a power of two): exact tile n×8. So M = 3 gets 3×8 instead of 4×8, and M = 5–7 get 5/6/7×8 instead of 8×8.
+  - Otherwise (n ≥ 8, both dims large, or dynamic): 8×12.
+  - Narrow N is transposed into narrow M, as IREE does, so the kernels always see M0 ≤ 8.
+- **Kernels:** `gen_iree_ukr.sh -I neon` now generates 1/2/3/4/5/6/7/8×8 and 8×12 (18 `.ll` files). `mmt4d_arm_64_ukr.c` wraps them and its selector handles N0 = 8 (M0 = 1–8) and 8×12. With C (IREE's shapes) the extra kernels are linked but unused.
+- **Pack/unpack:** with `--iree-llvmcpu-enable-ukernels=mmt4d` only mmt4d is a ukernel. Pack and unpack are codegen dispatches (no `iree_uk_pack`/`iree_uk_unpack` in the linked IR), so a new M0/N0 does not fall back to a slow generic pack ukernel; codegen emits the pack for whatever tile is chosen.
+
+Verified on the M4:
+- **Tile choice** (from `innerTileSizes` in `--compile-to=stream`): M = 3/5/7 → 3/5/7×8; M = 8, 256³, 100×200×50 → 8×12; 1024×3×1024 (narrow N) → 3×8 transposed. Without the flag, the choice is IREE's as before.
+- **The ukr kernels run:** in the dumps, each dispatch references the expected `ukr_neon_<shape>_b0_tile` after optimization.
+- **Kernel check:** a standalone C test calls all 18 kernels (b0 and b1) on packed panels for K ∈ {1, 2, 3, 7, 8, 9, 16, 33, 64, 257, 1024} against a double-precision reference: 198/198 ok. The kernels were compiled with the generator's `llc` (`-mcpu=apple-m1`); Apple's clang can't read this IR.
+- **End to end:** all 93 rows of the sweep below are correct, and matmuls into an existing output are correct for 3×64×37, 5×40×64, 6×24×16, 7×80×33, 96×120×64 and 17×30×9.
+
+Results: M4, prepack B, 1 thread, f32, 10 reps, one run (`test/iree_shapes/stage2.csv`, CSV in `results/iree_e2e/m4_stage2_prepackb.csv`). GFLOP/s for N×K = 1024×1024 / 4096×1024 / 1024×4096:
+
+| M | C2 tile | B (IREE) | C (stage 1) | C2 (stage 2) | C2 / C | C2 / B |
+|---|---|---|---|---|---|---|
+| 1, 2, 4 | same as C | | | | 0.98–1.03× | as stage 1 |
+| 3 | 3×8 (C: 4×8) | 47 / 49 / 48 | 80 / 84 / 86 | **96 / 98 / 97** | 1.14–1.20× | **2.0×** |
+| 5 | 5×8 (C: 8×8) | 65 / 69 / 70 | 65 / 71 / 72 | **117 / 121 / 118** | **1.64–1.79×** | 1.68–1.81× |
+| 6 | 6×8 (C: 8×8) | 76 / 81 / 80 | 79 / 81 / 84 | **115 / 118 / 117** | **1.40–1.45×** | 1.46–1.51× |
+| 7 | 7×8 (C: 8×8) | 88 / 95 / 92 | 88 / 98 / 95 | **109 / 112 / 111** | 1.15–1.23× | 1.17–1.23× |
+| 8 | 8×12 (C: 8×8) | 108 / 111 / 119 | 110 / 112 / 109 | **116 / 120 / 118** | 1.05–1.09× | 0.99–1.09× |
+
+Other shapes (GFLOP/s, B / C / C2):
+- 256³: 104 / 105 / 105. 512³: 108 / 110 / **115**. 1024³: 119 / 113 / 119. One run each; C's 113 at 1024³ is probably noise, so rerun before reading anything into it.
+- 1024×3×1024 and 1024×6×1024 (narrow N): 15 / 14 / 16 and 28 / 29 / 31. All three configs are slow, because A (1024×1024, not constant) is packed on every call and dominates.
+- 100×200×50: 64 / 63 / **58** (0.90×). This is a tiny matmul (31 µs), where 8×12 pads N from 200 to 204 and the short K = 50 gives little room. A case to watch: maybe small matmuls should keep 8×8.
+
+Reading:
+- **Exact narrow tiles pay off most at M = 5–6.** IREE pads these to 8 rows (up to 37% wasted FMAs), and its 8×8 tile has no K-split anyway. C2 gets 115–121 GFLOP/s at M = 5–6, about the same as the full 8×12 tile.
+- **M = 7 is lower (about 110):** 7×8 has 14 accumulators, below the 16 needed to hide the FMA latency. It is probably not K-split, because doubling to 28 accumulators would leave too few registers under the generator's budget (`num_vecs − vecsPerStep − 2`). Not checked yet.
+- **8×12 matches the tile-level gain** (1.06–1.10×) at M = 8 and 512³, ties at 256³ and 1024³, and loses on the tiny 100×200×50.
+
+Remaining stage 2 steps:
+1. **x86:** 6×16 (AVX2), 12×32 (AVX-512) and the exact narrow tiles, after x86 stage 1.
+2. **Repeated runs** (5 runs, as for the tile level) of the stage 2 sweep, plus the square sweep and the ResNet50 IM2ROW shapes, and the arg-B mode for the share of pack time.
+3. **Small matmuls:** decide whether 8×12 should only be used above some size (100×200×50 lost 10%).
+4. **Pack share:** measure the pack/unpack share with Tracy (`scripts/build_iree.sh -T`) for the new shapes, especially 3/5/6/7-row A packs and 12-wide B packs in arg-B mode.
+
+**After stage 2: evaluate prefetching in the micro-kernels.**
+- **Today neither side prefetches inside the tile function.** IREE's tile functions have no prefetches. The only ones are three hints per row of tiles in the shared outer loop, `iree_uk_mmt4d_using_tile_func` (`runtime/src/iree/builtins/ukernel/mmt4d.c:87-91`): output row to L3, then the LHS panel and the first RHS panel to L1. Both configs B and C use this same loop, so the comparison is fair. The ukr generator has K-loop prefetch code, but it is commented out (`lib/Ukernel.cpp:196`, `:250-254`).
+- **Where it could help:** the cases that are not FMA-bound.
+  - Narrow tiles at large K, which become L1/L2-bandwidth bound (section 3; for example 1×16 at K = 1024).
+  - Cold mode.
+  - Wide RHS panels from the stage 2 shapes.
+- **How to test:**
+  1. Re-enable the generator's prefetch with a lookahead parameter.
+  2. Compare with and without it, first at tile level (`scripts/iree_tile_bench.sh`, hot/warm/cold), then in IREE (`iree_bench.py --prepack-b`).
+  3. Keep it only where it measurably helps. IREE's `common.h` asks for explicit prefetches to be justified by measurements on a specific CPU.
 
 ### B. Upstream route
 - Target the new `inner_tiled` LLVM-ukernel framework (`#iree_cpu.ukernel_provider`, `--iree-llvmcpu-enable-llvm-ukernels=inner_tiled`, PRs #24567–24569, tracking issue #24574). Its pointer-plus-offset ABI maps closely onto `--entry=bare`.

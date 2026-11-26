@@ -4,8 +4,11 @@ check results against numpy and report GFLOP/s (see plan.md, "Level 2").
 Configs:
   A  data tiling + codegen (ukernels off)
   B  data tiling + IREE mmt4d ukernels
-  C  data tiling + ukr-mlir tile functions inside IREE's mmt4d ukernel
-     (needs iree-compile from the fork in external/iree, see SUMMARY.md 4.4)
+  C  data tiling + ukr-mlir tile functions inside IREE's mmt4d ukernel, IREE's
+     tile shapes (stage 1; needs iree-compile from the fork in external/iree,
+     see SUMMARY.md 4.4)
+  C2 C + ukr-mlir tile shapes in the encoding (stage 2: exact narrow tiles,
+     8x12 on arm64)
   D  Arm SME codegen (no data tiling, scalable vectorization, +sme)
 
 Usage:
@@ -51,6 +54,12 @@ CONFIGS = {
         "--iree-opt-data-tiling",
         "--iree-llvmcpu-enable-ukernels=mmt4d",
         "--iree-llvmcpu-ukr-tiles",
+    ],
+    "C2": TARGET + [
+        "--iree-llvmcpu-target-cpu=host",
+        "--iree-opt-data-tiling",
+        "--iree-llvmcpu-enable-ukernels=mmt4d",
+        "--iree-llvmcpu-ukr-tile-shapes",
     ],
     # 'host' cannot be combined with explicit features, so name the CPU.
     # Without --iree-llvmcpu-enable-scalable-vectorization IREE emits NEON.
@@ -175,7 +184,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--iree-bin", default=os.environ.get("IREE_BIN", ""),
                    help="directory with iree-compile & co (default: $IREE_BIN or PATH)")
-    p.add_argument("-c", "--configs", default="A,B,D", help="comma-separated subset of A,B,C,D")
+    p.add_argument("-c", "--configs", default="A,B,D", help="comma-separated subset of A,B,C,C2,D")
     p.add_argument("-s", "--square", default="", help="comma-separated square sizes, e.g. 256,512,1024")
     p.add_argument("--shapes-file", help="CSV with M,N,K per line ('#' comments allowed)")
     p.add_argument("-p", "--dtype", default="f32", choices=sorted(MLIR_TYPES))

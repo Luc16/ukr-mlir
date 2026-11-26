@@ -64,7 +64,7 @@ fi
 # Per-ISA machine model and IREE's f32 tile shapes (enumerateMatmulTile<Arch>).
 case "$ISA" in
     neon)   D_ARCH=firestorm; D_VEC=128; D_REGS=32; D_UNITS=4; D_LAT=4
-            IREE_ARCH=arm_64; D_SHAPES="1x8 2x8 4x8 8x8" ;;
+            IREE_ARCH=arm_64; D_SHAPES="1x8 2x8 3x8 4x8 5x8 6x8 7x8 8x8 8x12" ;;
     avx2)   D_ARCH=haswell; D_VEC=256; D_REGS=16; D_UNITS=2; D_LAT=4
             IREE_ARCH=x86_64; D_SHAPES="1x8 2x8 4x8 8x8" ;;
     avx512) D_ARCH=skx; D_VEC=512; D_REGS=32; D_UNITS=2; D_LAT=4
