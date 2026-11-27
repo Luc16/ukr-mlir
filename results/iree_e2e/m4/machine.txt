@@ -1,0 +1,4 @@
+node: macmini  date: 2026-11-27T09:45:10-03:00
+ukr-mlir: c8bce03
+iree: cd2746b94
+Apple M4
