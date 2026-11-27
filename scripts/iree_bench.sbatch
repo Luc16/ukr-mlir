@@ -2,14 +2,17 @@
 # Slurm wrapper for the end-to-end IREE comparison (configs B, C, C2; stage 1
 # and 2, SUMMARY.md 5.A) on the sorgan cluster. Takes the whole node
 # (--exclusive), records the machine, checks the generated kernels outside
-# IREE, then runs scripts/iree_bench.py RUNS times with B prepacked and
-# ARG_RUNS times with B as an argument. iree-run-module / iree-benchmark-module
-# are pinned to PIN_CPU; iree-compile uses the whole node.
+# IREE, then runs scripts/iree_bench.py RUNS times with B prepacked (module
+# constant), ARG_RUNS times with B as an argument and PARAM_RUNS times with B
+# packed offline by IREE's parameter encoder. iree-run-module /
+# iree-benchmark-module are pinned to PIN_CPU and use the caching device
+# allocator (iree_bench.py's default); iree-compile uses the whole node.
 #
 #   sbatch -w sorgan-cpu1 --export=ALL,ISA=avx512 scripts/iree_bench.sbatch
 #   sbatch -w sorgan-cpu6 --export=ALL,ISA=avx2   scripts/iree_bench.sbatch
 #
 # Environment: ISA (avx2|avx512), RUNS (default 3), ARG_RUNS (default 1),
+# PARAM_RUNS (default 1),
 # SHAPES (default test/iree_shapes/x86.csv), CONFIGS (default B,C,C2),
 # REPS (default 10), PIN_CPU (default 0), LLVM_DIR (llc for the kernel check,
 # default ~/llvm-project/build), CLANG_BIN, OUT (default
@@ -28,6 +31,7 @@ cd "${SLURM_SUBMIT_DIR:-.}"
 ISA=${ISA:?set ISA=avx2|avx512}
 RUNS=${RUNS:-3}
 ARG_RUNS=${ARG_RUNS:-1}
+PARAM_RUNS=${PARAM_RUNS:-1}
 SHAPES=${SHAPES:-test/iree_shapes/x86.csv}
 CONFIGS=${CONFIGS:-B,C,C2}
 REPS=${REPS:-10}
@@ -67,5 +71,9 @@ done
 for i in $(seq 1 "$ARG_RUNS"); do
     echo ">> B as argument, run $i/$ARG_RUNS on $NODE" >&2
     bench "$OUT/argb_run_$i.csv"
+done
+for i in $(seq 1 "$PARAM_RUNS"); do
+    echo ">> B packed offline (parameter encoder), run $i/$PARAM_RUNS on $NODE" >&2
+    bench "$OUT/paramb_run_$i.csv" --prepack-b param
 done
 echo ">> done: $OUT" >&2

@@ -1,4 +1,4 @@
-node: sorgan-cpu1  isa: avx512  pin cpu: 0  date: 2026-11-27T02:19:47+00:00
+node: sorgan-cpu1  isa: avx512  pin cpu: 0  date: 2026-11-27T14:46:41+00:00
 ukr-mlir: 796d670-dirty
 iree: 8e51263745-dirty
 iree-compile: IREE (https://iree.dev):
@@ -18,7 +18,7 @@ Thread(s) per core:                      2
 Core(s) per socket:                      24
 Socket(s):                               1
 Stepping:                                7
-CPU(s) scaling MHz:                      96%
+CPU(s) scaling MHz:                      97%
 CPU max MHz:                             3700.0000
 CPU min MHz:                             1000.0000
 BogoMIPS:                                4200.00

@@ -12,7 +12,7 @@ BUILD_TYPE="Release"
 ASSERTIONS="ON"
 TRACING="OFF"
 CONFIGURE_ONLY=0
-TARGETS=(iree-compile iree-opt iree-run-module iree-benchmark-module)
+TARGETS=(iree-compile iree-opt iree-run-module iree-benchmark-module iree-encode-parameters iree-dump-parameters)
 
 function usage() {
     echo "Usage: $0 [options]" >&2

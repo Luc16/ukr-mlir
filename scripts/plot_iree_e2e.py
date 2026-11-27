@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Plot the end-to-end IREE comparison (configs B, C, C2; SUMMARY.md 5.A) on
-Apple M4, AVX-512 (sorgan-cpu1) and AVX2 (sorgan-cpu6), with B prepacked
-(--mode prepack, prepackb_run_*.csv) or passed as an argument (--mode arg,
-argb_run_*.csv).
+Apple M4, AVX-512 (sorgan-cpu1) and AVX2 (sorgan-cpu6), with B prepacked as a
+module constant (--mode prepack, prepackb_run_*.csv), passed as an argument
+(--mode arg, argb_run_*.csv) or packed offline by IREE's parameter encoder
+(--mode param, paramb_run_*.csv).
 
 Top row: GFLOP/s vs M for N x K = 1024 x 1024 (or --nk), one line per config.
 Bottom row: speedup over B (IREE) of C and C2 on the larger shapes.
@@ -28,6 +29,7 @@ ARCHS = [  # title, results directory
 MODES = {  # mode: CSV prefix, title text
     "prepack": ("prepackb", "B prepacked"),
     "arg": ("argb", "B as an argument (packed on every call)"),
+    "param": ("paramb", "B packed offline (IREE parameter encoder)"),
 }
 CONFIGS = {  # config: label, color, marker
     "B": ("B: IREE ukernels", "#2a78d6", "o"),

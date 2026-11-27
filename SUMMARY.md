@@ -373,6 +373,13 @@ Verified on the M4:
 **Prepack B** (`iree_bench.py --prepack-b`, 2026-11-26).
 - **What it does:** B is written into the module as a constant, like model weights.
 - **What IREE does with it:** IREE hoists B's pack into an initializer that runs once at module load. This was checked in the `--compile-to=flow` output. Each call then packs only A and runs the mmt4d dispatch.
+- **IREE's own route, `--prepack-b param`** (2026-11-27): the way IREE deploys weights. B is packed fully offline by IREE's parameter encoder:
+  1. `iree-compile … --iree-parameter-encoder-output-file=enc.mlir` also writes an encoder module. It holds the constant B, the pack dispatch and the already-resolved layout (e.g. `innerTileSizes = [12, 1]` for the M4 C2 RHS).
+  2. `iree-compile enc.mlir` (same flags), then `iree-encode-parameters --module=enc.vmfb --output=encoded=packed.irpa` runs it and writes the packed B (`encoded::parameter0`, with N padded to the tile).
+  3. The main module no longer embeds B; it is run with `--parameters=encoded=packed.irpa`. No pack of B runs in the benchmarked process, not even at load.
+
+  The per-call work is the same as with the constant (pack A, mmt4d + unpack), and so are the timings: 256³ on the M4 0.311 vs 0.310 ms, on sorgan within a few percent. Correct on all shapes tried. Needs `iree-encode-parameters`, now built by `scripts/build_iree.sh`. The encoder is the useful route when B is large (no 16 MB hex constant in the MLIR) or for models.
+- **Device allocator:** since 2026-11-27, `iree_bench.py` and `iree_run_one.py` run with `--device_allocator=caching` (`--device-allocator ''` for IREE's default). See problem 3 in the x86 section: with the default allocator, glibc can return the per-call buffers to the OS and every call page-faults them back.
 
 Preliminary M4 sweep: `test/iree_shapes/small_m.csv`, configs B and C, 1 thread, 10 reps, one run. The CSVs are `results/iree_e2e/m4_prelim_{argb,prepackb}.csv`. Values are ukr / IREE (C / B); all rows are correct.
 
@@ -495,11 +502,45 @@ Reading:
 - **Exact narrow tiles help when IREE pads a lot:** M = 9 on AVX-512 (IREE pads to 16) gains 1.25× over C and 1.5× over IREE; M = 3 on AVX2 gains 1.10–1.30×. AVX2 M = 9–12 gains 1.4–1.7×, because 6×16 pads 9–12 to 12 while IREE's 8×8 pads them to 16 and is also the weaker tile.
 - **Problem 1, padding from the large tile:** M = 16 on AVX-512 gets 12×32, so M is padded to 24 (1.5× the work), and loses 19–22% against C's 16×16. AVX2 M = 8 gets 6×16, padded to 12, and loses 16–18% against 8×8. The rule "n ≤ maxNarrow → narrow tile, else large tile" should compare padding: at M = 16 (AVX-512) and M = 8 (AVX2) the exact 16×16 / 8×8 tiles exist and do no padding.
 - **Problem 2, AVX2 6×8 at M = 6 is 8–9% slower than C's 8×8**, although 8×8 pads 2 rows. Not explained yet; check the 6×8 kernel's K-split (6 accumulators of 8 floats) at tile level.
-- **Problem 3, the large tiles lose on mid-size square matmuls with prepacked B,** but win with B as an argument: AVX-512 12×32 at 256³ is 0.69× of C prepacked but 1.10× with arg B; AVX2 6×16 at 512³ is 0.80× vs 1.06×. With arg B the timed part includes B's pack, so the mmt4d dispatch itself must be slower in the prepack build. That points at a difference in the compiled dispatch (for example how the constant packed B or the fused unpack is tiled), not at the kernel. Not explained yet; compare the dumped dispatches of both modes.
+- **Problem 3, the large tiles seemed to lose on mid-size square matmuls with prepacked B** (AVX-512 12×32 at 256³ was 0.69× of C prepacked but 1.10× with arg B; AVX2 6×16 at 512³ 0.80× vs 1.06×). **Solved, 2026-11-27: a measurement artifact of the allocator, not the kernel or the compiled code.**
+  - The compiled code is the same in both modes: the mm dispatch differs only in its bindings (B in its own constant buffer instead of sharing the transient with A), and the host program runs the same pack-A + mm dispatches per call for C and C2.
+  - In prepack mode each call took about 96 page faults (`perf stat`, 256³, cpu1), about 0.12 ms. glibc returned the per-call buffers to the OS (trim / mmap threshold) and every call faulted them back in. Whether it happens depends on allocation sizes and order; in the sweep it hit C2 (transient 270336 bytes) but not C (262144); in a later probe it hit B, C and C2 alike. Arg mode had no faults.
+  - With `GLIBC_TUNABLES=glibc.malloc.trim_threshold=…:glibc.malloc.mmap_threshold=…` or with IREE's `--device_allocator=caching`, the faults are gone. 256³, cpu1, ms (B / C / C2): prepack default 0.419 / 0.374 / 0.360, prepack caching **0.284 / 0.238 / 0.222**, arg caching 0.305 / 0.261 / 0.236. C2 is then 1.28× over B, as with arg B.
+  - The M4 is not affected (macOS malloc): prepack 256³ 0.309 vs 0.307 ms with and without the caching allocator.
+  - Fix: `iree_bench.py` uses the caching allocator by default. The x86 tables above are from the default allocator; see the rerun below.
+  - Side note: when compiling IREE's dumped dispatch benchmarks (`--iree-hal-dump-executable-benchmarks-to`), pass the same ukr flags. Without them C2's 12×32 tile has no ukr tile function and falls back to IREE's generic tile (17 ms instead of 0.17 ms at 256³).
 - At 1024³ the large tiles win clearly: 1.25× (AVX-512) and 1.12× (AVX2) prepacked, 1.41× and 1.36× with arg B.
 
+**Rerun with the caching allocator, all three architectures** (2026-11-27). Same 39 shapes (`test/iree_shapes/x86.csv`) on the M4, cpu1 and cpu6, B, C and C2, 1 thread, 10 reps: B as a module constant (3 runs, median), B as an argument (1 run) and B packed offline by the parameter encoder (1 run). All 585 rows per machine are correct; kernel checks 374/374 (AVX-512) and 198/198 (AVX2). CSVs in `results/iree_e2e/m4/` and `results/iree_e2e_x86/sorgan-cpu{1,6}/` (this replaces the default-allocator x86 CSVs; those are in git history). Plots: `results/plots/iree_e2e_{prepackb,argb,paramb}.png` (`scripts/plot_iree_e2e.py --mode prepack|arg|param`). Largest run-to-run spread of a row over the 3 constant-B runs: 11% (M4, B at M = 1, a 0.11 ms call); most rows under 2%.
+
+Speedup over B (IREE), B prepacked as a constant, C / C2:
+
+| shape | M4 | AVX-512 | AVX2 |
+|---|---|---|---|
+| 1×1024×1024 | 2.76 / 2.76 | 0.99 / 0.99 | 1.47 / 1.46 |
+| 2×1024×1024 | 2.58 / 2.58 | 0.99 / 0.99 | 1.35 / 1.35 |
+| 3×1024×1024 | 1.72 / **2.05** | 0.99 / 1.03 | 0.98 / **1.28** |
+| 5×1024×1024 | 1.01 / **1.81** | 1.01 / 1.08 | 1.01 / 1.05 |
+| 6×1024×1024 | 1.04 / **1.51** | 1.01 / 1.04 | 1.03 / 0.93 |
+| 8×1024×1024 | 1.02 / 1.08 | 1.01 / 1.00 | 1.02 / 0.84 |
+| 9×1024×1024 | 1.01 / 1.08 | 1.19 / **1.49** | 1.01 / **1.63** |
+| 12×1024×1024 | 1.01 / 1.07 | 1.18 / **1.35** | 1.01 / **1.72** |
+| 16×1024×1024 | 1.01 / 1.08 | 1.19 / 0.92 | 1.02 / 1.10 |
+| 1×4096×1024 | 2.67 / 2.65 | 1.00 / 0.99 | 1.12 / 1.12 |
+| 9×4096×1024 | 1.01 / 1.09 | 1.21 / **1.55** | 1.02 / **1.48** |
+| 100×200×50 | 0.98 / 0.89 | 1.06 / 1.07 | 1.13 / 1.10 |
+| 256³ | 1.01 / 1.01 | 1.20 / **1.29** | 1.06 / 0.99 |
+| 512³ | 1.02 / 1.07 | 1.25 / 1.24 | 1.03 / 1.05 |
+| 1024³ | 0.95 / 0.99 | 1.20 / **1.38** | 1.02 / **1.24** |
+
+Reading:
+- **Problem 3 is gone:** AVX-512 256³ / 512³ / 1024³ are now 1.29 / 1.24 / 1.38× (C2) instead of 0.81 / 0.97 / 1.25×, AVX2 512³ 1.05× instead of 0.83×.
+- **Problems 1 and 2 remain** (AVX-512 M = 16: 0.92×; AVX2 M = 8: 0.84×, M = 6: 0.93×), as expected: they are tile-choice issues.
+- **Parameter encoder vs constant:** the same within a few percent on almost every row (e.g. AVX-512 C2 at 256³ 1.32 vs 1.29×, 1024³ 1.42 vs 1.38×). One exception: AVX2 256³ / 512³ / 1024³, where the param mode gives C2 1.18 / 1.19 / 1.32× against 0.99 / 1.05 / 1.24× with the constant. The C2 time barely changes; B (IREE) is slower in param mode (256³: 0.385 vs 0.336 ms). The constant-mode times are stable over the 3 runs (B / C / C2 0.336 / 0.317 / 0.339 ms), so this is not noise. Probably sensitivity to where the packed B buffer sits: the E-2224 has 256 KB of L2 per core, less than the 256³ working set. Not verified.
+- **B as an argument:** the large tiles still win at 1024³ (AVX-512 1.41×, AVX2 1.36×). On the M4, C2 is 6–13% slower than C at M = 8–16 (8×12 vs 8×8 tile); this is probably the cost of packing B into the 12-wide layout on every call. Not verified.
+
 Remaining stage 2 steps:
-1. **x86 fixes:** choose between the narrow tile and the large tile by padded work (problem 1); investigate AVX2 6×8 (problem 2) and the prepack mid-size regression (problem 3).
+1. **x86 fixes:** choose between the narrow tile and the large tile by padded work (problem 1); investigate AVX2 6×8 (problem 2). Both wait until the set of kernels to offer IREE is decided. Problem 3 is solved (allocator).
 2. **Repeated runs** (5 runs, as for the tile level) of the stage 2 sweep, plus the square sweep and the ResNet50 IM2ROW shapes, and the arg-B mode for the share of pack time.
 3. **Small matmuls:** decide whether 8×12 should only be used above some size (100×200×50 lost 10%).
 4. **Pack share:** measure the pack/unpack share with Tracy (`scripts/build_iree.sh -T`) for the new shapes, especially 3/5/6/7-row A packs and 12-wide B packs in arg-B mode.

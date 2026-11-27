@@ -18,8 +18,20 @@ Usage:
       --shapes-file test/iree_shapes/small_m.csv
 
 --prepack-b writes B into the module as a constant, the way model weights are:
-IREE then packs it once at compile time instead of on every call, and @mm takes
-only A.
+IREE hoists its pack into an initializer that runs once at module load, and @mm
+takes only A (CSV column b = prepack).
+--prepack-b param goes one step further, the way IREE deploys weights: the
+compile also writes a parameter encoder module (--iree-parameter-encoder-output-file),
+iree-encode-parameters runs it offline to write the packed B to an .irpa, and
+the main module only loads that (--parameters=encoded=...). No pack of B runs
+in the benchmarked process at all (b = param). The per-call work is the same
+as with the constant: pack A, then mmt4d + unpack.
+
+iree-run-module / iree-benchmark-module use IREE's caching device allocator
+(--device-allocator, default caching). With the default allocator, glibc can
+return the per-call buffers to the OS, and every call then page-faults them
+back (about 96 faults, 0.12 ms per call at 256^3 on sorgan-cpu1), depending
+on allocation sizes; this was "problem 3" in SUMMARY.md 5.A.
   python3 scripts/iree_bench.py --shapes-file shapes.csv -o results/iree.csv
 """
 
@@ -111,10 +123,11 @@ def run(cmd, timeout, cpu=None):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, preexec_fn=pin)
 
 
-def device_flags(threads):
+def device_flags(threads, allocator="caching"):
+    alloc = [f"--device_allocator={allocator}"] if allocator else []
     if threads == 1:
-        return ["--device=local-sync"]
-    return ["--device=local-task", f"--task_topology_max_group_count={threads}"]
+        return ["--device=local-sync", *alloc]
+    return ["--device=local-task", f"--task_topology_max_group_count={threads}", *alloc]
 
 
 def parse_shapes(args):
@@ -131,7 +144,7 @@ def parse_shapes(args):
 
 
 def bench_one(args, cfg, m, n, k, workdir):
-    suffix = "_prepackb" if args.prepack_b else ""
+    suffix = {None: "", "const": "_prepackb", "param": "_paramb"}[args.prepack_b]
     tag = f"{cfg}_{m}x{n}x{k}_{args.dtype}{suffix}"
     src = os.path.join(workdir, f"mm_{m}x{n}x{k}_{args.dtype}{suffix}.mlir")
     vmfb = os.path.join(workdir, f"{tag}.vmfb")
@@ -143,9 +156,31 @@ def bench_one(args, cfg, m, n, k, workdir):
     with open(src, "w") as f:
         f.write(matmul_mlir(m, n, k, args.dtype, b if args.prepack_b else None))
 
-    r = run([tool(args.iree_bin, "iree-compile"), src, *CONFIGS[cfg], "-o", vmfb], args.timeout)
+    params = []
+    if args.prepack_b == "param":
+        enc_mlir, enc_vmfb = os.path.join(workdir, f"enc_{tag}.mlir"), os.path.join(workdir, f"enc_{tag}.vmfb")
+        irpa = os.path.join(workdir, f"packed_{tag}.irpa")
+        for f in (enc_mlir, irpa):
+            if os.path.exists(f):
+                os.remove(f)
+        encoder = [f"--iree-parameter-encoder-output-file={enc_mlir}"]
+    else:
+        encoder = []
+
+    r = run([tool(args.iree_bin, "iree-compile"), src, *CONFIGS[cfg], *encoder, "-o", vmfb], args.timeout)
     if r.returncode != 0:
         return {"status": "compile_error", "detail": r.stderr.strip().splitlines()[-1:]}
+    # Without an encoding (config D) there is nothing to encode, no encoder is
+    # written and B stays a constant in the main module.
+    if encoder and os.path.exists(enc_mlir):
+        r = run([tool(args.iree_bin, "iree-compile"), enc_mlir, *CONFIGS[cfg], "-o", enc_vmfb], args.timeout)
+        if r.returncode != 0:
+            return {"status": "encoder_compile_error", "detail": r.stderr.strip().splitlines()[-1:]}
+        r = run([tool(args.iree_bin, "iree-encode-parameters"), f"--module={enc_vmfb}",
+                 f"--output=encoded={irpa}", "--quiet"], args.timeout)
+        if r.returncode != 0:
+            return {"status": "encode_error", "detail": r.stderr.strip().splitlines()[-1:]}
+        params = [f"--parameters=encoded={irpa}"]
 
     a_npy, b_npy = os.path.join(workdir, f"a_{tag}.npy"), os.path.join(workdir, f"b_{tag}.npy")
     out_npy = os.path.join(workdir, f"out_{tag}.npy")
@@ -154,7 +189,8 @@ def bench_one(args, cfg, m, n, k, workdir):
     if not args.prepack_b:
         np.save(b_npy, b)
         inputs.append(f"--input=@{b_npy}")
-    common = [f"--module={vmfb}", "--function=mm", *device_flags(args.threads), *inputs]
+    common = [f"--module={vmfb}", "--function=mm", *device_flags(args.threads, args.device_allocator),
+              *params, *inputs]
 
     r = run([tool(args.iree_bin, "iree-run-module"), *common, f"--output=@{out_npy}"], args.timeout, args.pin_cpu)
     if r.returncode != 0:
@@ -190,8 +226,13 @@ def main():
     p.add_argument("-s", "--square", default="", help="comma-separated square sizes, e.g. 256,512,1024")
     p.add_argument("--shapes-file", help="CSV with M,N,K per line ('#' comments allowed)")
     p.add_argument("-p", "--dtype", default="f32", choices=sorted(MLIR_TYPES))
-    p.add_argument("--prepack-b", action="store_true",
-                   help="make B a constant (like model weights) so IREE packs it at compile time")
+    p.add_argument("--prepack-b", nargs="?", const="const", choices=["const", "param"],
+                   help="B prepacked like model weights: 'const' (the default when given without a "
+                        "value) makes B a module constant packed by an initializer at load; 'param' "
+                        "packs it offline with IREE's parameter encoder (see above)")
+    p.add_argument("--device-allocator", default="caching",
+                   help="--device_allocator for iree-run-module / iree-benchmark-module "
+                        "(default caching; '' for IREE's default)")
     p.add_argument("-t", "--threads", type=int, default=1)
     p.add_argument("-r", "--reps", type=int, default=20, help="benchmark repetitions (median reported)")
     p.add_argument("-w", "--workdir", default="tmp/iree")
@@ -215,7 +256,7 @@ def main():
 
     fields = ["config", "M", "N", "K", "dtype", "b", "threads", "status", "median_ms", "gflops",
               "max_rel_err"]
-    b_mode = "prepack" if args.prepack_b else "arg"
+    b_mode = {None: "arg", "const": "prepack", "param": "param"}[args.prepack_b]
     rows = []
     print(f"{'cfg':<4}{'M':>6}{'N':>6}{'K':>6}  {'b':<8}{'status':<14}{'ms':>10}{'GFLOP/s':>10}")
     for (m, n, k) in shapes:
