@@ -105,8 +105,10 @@ def tool(bin_dir, name):
     return path
 
 
-def run(cmd, timeout):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def run(cmd, timeout, cpu=None):
+    """Run cmd; with `cpu` (Linux only), pin it to that CPU."""
+    pin = (lambda: os.sched_setaffinity(0, {cpu})) if cpu is not None else None
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, preexec_fn=pin)
 
 
 def device_flags(threads):
@@ -154,7 +156,7 @@ def bench_one(args, cfg, m, n, k, workdir):
         inputs.append(f"--input=@{b_npy}")
     common = [f"--module={vmfb}", "--function=mm", *device_flags(args.threads), *inputs]
 
-    r = run([tool(args.iree_bin, "iree-run-module"), *common, f"--output=@{out_npy}"], args.timeout)
+    r = run([tool(args.iree_bin, "iree-run-module"), *common, f"--output=@{out_npy}"], args.timeout, args.pin_cpu)
     if r.returncode != 0:
         return {"status": "run_error", "detail": r.stderr.strip().splitlines()[-1:]}
     ref = a.astype(np.float64) @ b.astype(np.float64)
@@ -165,7 +167,7 @@ def bench_one(args, cfg, m, n, k, workdir):
     r = run([tool(args.iree_bin, "iree-benchmark-module"), *common,
              f"--benchmark_repetitions={args.reps}",
              "--benchmark_report_aggregates_only=true",
-             "--benchmark_format=json"], args.timeout)
+             "--benchmark_format=json"], args.timeout, args.pin_cpu)
     if r.returncode != 0:
         return {"status": "bench_error", "detail": r.stderr.strip().splitlines()[-1:]}
     report = json.loads(r.stdout[r.stdout.index("{"):])
@@ -195,6 +197,9 @@ def main():
     p.add_argument("-w", "--workdir", default="tmp/iree")
     p.add_argument("-o", "--output", help="CSV file for results")
     p.add_argument("--timeout", type=int, default=600, help="per-command timeout in seconds")
+    p.add_argument("--pin-cpu", type=int, default=None,
+                   help="pin iree-run-module / iree-benchmark-module to this CPU (Linux); "
+                        "iree-compile stays unpinned")
     args = p.parse_args()
     args.square = [int(x) for x in args.square.split(",") if x]
 

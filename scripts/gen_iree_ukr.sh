@@ -61,14 +61,16 @@ if [[ -z "$ISA" ]]; then
     esac
 fi
 
-# Per-ISA machine model and IREE's f32 tile shapes (enumerateMatmulTile<Arch>).
+# Per-ISA machine model and tile shapes: IREE's f32 shapes (stage 1), plus the
+# exact narrow tiles and the larger full tile of stage 2 (chooseUkrMatmulTile in
+# the fork's CPUEncodingExternalModels.cpp). Must match mmt4d_<arch>_ukr.c.
 case "$ISA" in
     neon)   D_ARCH=firestorm; D_VEC=128; D_REGS=32; D_UNITS=4; D_LAT=4
             IREE_ARCH=arm_64; D_SHAPES="1x8 2x8 3x8 4x8 5x8 6x8 7x8 8x8 8x12" ;;
     avx2)   D_ARCH=haswell; D_VEC=256; D_REGS=16; D_UNITS=2; D_LAT=4
-            IREE_ARCH=x86_64; D_SHAPES="1x8 2x8 4x8 8x8" ;;
+            IREE_ARCH=x86_64; D_SHAPES="1x8 2x8 3x8 4x8 5x8 6x8 7x8 8x8 6x16" ;;
     avx512) D_ARCH=skx; D_VEC=512; D_REGS=32; D_UNITS=2; D_LAT=4
-            IREE_ARCH=x86_64; D_SHAPES="1x16 2x16 4x16 8x16 16x16" ;;
+            IREE_ARCH=x86_64; D_SHAPES="$(echo {1..16}x16) 12x32" ;;
     *) echo "Unknown ISA: $ISA" >&2; usage ;;
 esac
 ARCH=${ARCH:-$D_ARCH}; VEC_LEN=${VEC_LEN:-$D_VEC}; NUM_VECS=${NUM_VECS:-$D_REGS}

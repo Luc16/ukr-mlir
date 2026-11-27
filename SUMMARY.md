@@ -283,6 +283,10 @@ python3 scripts/iree_bench.py --iree-bin ~/iree-venv/bin -c A,B,D -s 256,512,102
   #   rsync -a sorgan:ukr-mlir/results/iree_tile_x86/ results/iree_tile_x86/
   ```
   One job (5 runs) takes about 8–10 minutes. A correctness-only check: `srun -p cpu -w <node> bash -c "export PATH=<clang dir>:\$PATH; scripts/iree_tile_bench.sh -l ~/llvm-project/build -I avx2 -c skylake -- --check-only"`.
+- **End-to-end (the fork, config B/C/C2):** a separate full clone at `~/ukr-mlir-iree` (ukr-mlir from GitHub plus the fork `Luc16/iree` branch `ukr` as `external/iree`), so `~/ukr-mlir` stays untouched. Uncommitted local changes are copied over with rsync.
+  - The submodule checkout takes about 26 min on NFS; `git status` inside `external/iree` is also slow there.
+  - Build: `sbatch -w sorgan-cpu1 scripts/build_iree.sbatch`, about 90 min from scratch with 16 jobs. One job per core (48) runs the 94 GB node out of memory, so `JOBS` defaults to 16.
+  - Run: `sbatch -w sorgan-cpu1 --export=ALL,ISA=avx512 scripts/iree_bench.sbatch` and `sbatch -w sorgan-cpu6 --export=ALL,ISA=avx2 scripts/iree_bench.sbatch`. Each job runs the kernel check (`scripts/iree_ukr_kernel_check.sh`), then 3 prepack-B runs and 1 arg-B run of `test/iree_shapes/x86.csv` with configs B, C and C2, pinned to CPU 0 (`iree_bench.py --pin-cpu`). Results go to `results/iree_e2e_x86/<node>/`; a job takes about 65 min.
 
 ### 4.4 The IREE fork (config C)
 
@@ -331,7 +335,7 @@ Two stages, so the K-split effect and the shape effect stay separate.
 
 **Stage 1: IREE's tile shapes, ukr tile functions.** Only the ukernel bitcode changes. The encoding and pack/unpack stay as they are in IREE.
 
-Status 2026-11-26: **arm64 is done and working** (fork commit `e933af63f`). x86 is next.
+Status 2026-11-27: **arm64 is done and working** (fork commit `e933af63f`). **x86 (AVX2, AVX-512) is done and working** (uncommitted in the fork); results in stage 2 below.
 
 How it is built:
 - **Kernels:** `scripts/gen_iree_ukr.sh -I <isa>` generates `ukr_<isa>_<M0>x<N0>_b{0,1}.ll` (bare entry, beta = 0 and beta = 1, K-split from the machine model) into `arch/<arch>/ukr/` in the fork.
@@ -386,13 +390,13 @@ Preliminary M4 sweep: `test/iree_shapes/small_m.csv`, configs B and C, 1 thread,
 - **M = 3 shows the stage 2 case.** It runs on the 4×8 tile with one padded row, so ukr gets 80–86 GFLOP/s against 110 at M = 4. An exact 3×8 tile would remove that waste.
 
 Remaining stage 1 steps:
-1. **x86:** do the same for AVX2 and AVX-512 (`gen_iree_ukr.sh -I avx2|avx512`, `mmt4d_x86_64_ukr.c`, the `x86_64` CMake, and a CPU-feature check in the selector, because AVX2 and AVX-512 share one bitcode). Then build on sorgan.
+1. **x86: done** (see "x86, stages 1 and 2" below).
 2. **Prepack B: done** (above). Still to do: time the mmt4d dispatch alone, using the `*_benchmark.mlir` files that `--iree-hal-dump-executable-files-to` writes. This gives the pack share directly.
 3. **Measure** small static M (1–4, plus 5–8 on AVX-512) with realistic K and N, the square sweep and the ResNet50 IM2ROW shapes. Repeat runs as for the tile-level results.
 
 **Stage 2: new tile shapes.** This changes the encoding, so the pack/unpack layout changes too.
 
-Status 2026-11-26: **arm64 is done and working** (uncommitted in the fork). x86 waits for x86 stage 1.
+Status 2026-11-27: **arm64 is done and working** (fork commit `8e5126374`). **x86 is done and working** (uncommitted in the fork); see "x86, stages 1 and 2" below.
 
 How it is built:
 - **Flag:** `iree-compile --iree-llvmcpu-ukr-tile-shapes` (config **C2** in `iree_bench.py` / `iree_run_one.py`). It implies `--iree-llvmcpu-ukr-tiles`, so C2 links the same `_ukr` bitcode as C and differs only in the tile choice. Both flags now live in `compiler/src/iree/compiler/Codegen/Utils/CPUUtils.cpp` (`isUkrTilesEnabled()`, `isUkrTileShapesEnabled()`), because the encoding resolver and the bitcode loader (`UKernel.cpp`) both need them.
@@ -430,8 +434,72 @@ Reading:
 - **M = 7 is lower (about 110):** 7×8 has 14 accumulators, below the 16 needed to hide the FMA latency. It is probably not K-split, because doubling to 28 accumulators would leave too few registers under the generator's budget (`num_vecs − vecsPerStep − 2`). Not checked yet.
 - **8×12 matches the tile-level gain** (1.06–1.10×) at M = 8 and 512³, ties at 256³ and 1024³, and loses on the tiny 100×200×50.
 
+**x86, stages 1 and 2** (2026-11-27, sorgan).
+
+How it is built (the same pattern as arm64):
+- **Kernels:** `gen_iree_ukr.sh -I avx2` generates 1–8×8 and 6×16; `-I avx512` generates 1–16×16 and 12×32 (52 `.ll` files in `arch/x86_64/ukr/`). The lowering is target-independent, so they were generated on the Mac.
+- **Wrapper and selector:** `arch/x86_64/mmt4d_x86_64_ukr.c`. AVX2 and AVX-512 share one bitcode, so `iree_uk_mmt4d_select_tile_func_x86_64_ukr` checks `iree_uk_cpu_x86_64_avx512_base` first, then `avx2_fma`. `mmt4d_x86_64_entry_point.c` calls it under `#ifdef IREE_UK_USE_UKR`; the CMake adds `ukernel_bitcode_x86_64_ukr.bc` as for arm64.
+- **Stage 2 tile choice** (`chooseUkrMatmulTile`): AVX-512: n ≤ 15 → n×16, else 12×32. AVX2+FMA: n ≤ 7 → n×8, else 6×16. Narrow N is transposed as before.
+- **Stage 1 tiles** are IREE's: AVX-512 1/2/4/8×16 for narrow M (M = 3 → 4×16, 5–8 → 8×16) and 16×16 otherwise; AVX2 1/2/4×8 for narrow M and 8×8 otherwise.
+
+Verified:
+- **Tile choice:** checked on the Mac by cross-compiling for cascadelake and skylake (`innerTileSizes` and the kernel referenced in each dispatch), e.g. M = 3: C 4×16 / 4×8, C2 3×16 / 3×8; M = 13: C2 13×16 (AVX-512), 6×16 (AVX2).
+- **Kernel check** on the nodes (`llc -mcpu=native`): avx512 374/374 ok on cpu1, avx2 198/198 ok on cpu6.
+- **End to end:** all 468 rows per node (39 shapes × 3 configs × 4 runs) are correct.
+
+Results: `results/iree_e2e_x86/sorgan-cpu{1,6}/`, 1 thread pinned to CPU 0, f32, 10 reps. Prepack B: median of 3 runs (run-to-run spread ≤ 2%, except 13×4096×1024 at 4% and 512³ at 5% on cpu1). Arg B: one run. Values are speedups over B (IREE), for N×K = 1024×1024 / 4096×1024.
+
+AVX-512, cpu1 (Xeon Gold 6252, Cascade Lake), prepack B:
+
+| M | C tile → C2 tile | C / B | C2 / B | C2 / C |
+|---|---|---|---|---|
+| 1, 2, 4 | same | 0.98–1.00 | 0.98–1.00 | 1.00 |
+| 3 | 4×16 → 3×16 | 0.98 / 0.99 | 1.02 / 1.03 | 1.04 |
+| 5–7 | 8×16 → 5/6/7×16 | 1.00–1.01 | 1.02–1.09 | 1.01–1.08 |
+| 8 | 8×16 | 1.01 | 1.01 | 1.00 |
+| 9 | 16×16 → 9×16 | 1.19 / 1.22 | **1.48 / 1.54** | 1.25 / 1.27 |
+| 12 | 16×16 → 12×16 | 1.19 / 1.16 | **1.36 / 1.40** | 1.14 / 1.21 |
+| 15 | 16×16 → 15×16 | 1.19 / 1.14 | 1.24 / 1.27 | 1.04 / 1.12 |
+| 16 | 16×16 → 12×32 | 1.19 / 1.15 | 0.92 / 0.94 | **0.78 / 0.81** |
+
+(M = 10, 11, 13, 14 fall between their neighbours.)
+
+AVX2, cpu6 (Xeon E-2224, Coffee Lake), prepack B:
+
+| M | C tile → C2 tile | C / B | C2 / B | C2 / C |
+|---|---|---|---|---|
+| 1 | 1×8 | **1.47** / 1.12 | 1.47 / 1.12 | 1.00 |
+| 2 | 2×8 | **1.34** / 1.05 | 1.35 / 1.06 | 1.00 |
+| 3 | 4×8 → 3×8 | 0.98 / 0.99 | 1.27 / 1.09 | 1.30 / 1.10 |
+| 4 | 4×8 | 0.97 / 1.00 | 0.98 / 1.00 | 1.00 |
+| 5 | 8×8 → 5×8 | 1.01 / 1.02 | 1.06 / 1.05 | 1.05 / 1.03 |
+| 6 | 8×8 → 6×8 | 1.02 / 1.03 | 0.93 / 0.94 | **0.91 / 0.92** |
+| 7 | 8×8 → 7×8 | 1.01 / 1.02 | 1.12 / 1.08 | 1.12 / 1.06 |
+| 8 | 8×8 → 6×16 | 1.02 / 1.02 | 0.84 / 0.86 | **0.82 / 0.84** |
+| 9–12 | 8×8 → 6×16 | 1.01–1.03 | **1.62–1.71 / 1.42–1.44** | 1.39–1.70 |
+| 13–16 | 8×8 → 6×16 | 1.01–1.08 | 1.09–1.20 | 1.07–1.13 |
+
+Other shapes, C / B and C2 / B (prepack; arg B in brackets):
+
+| Shape | AVX-512 C | AVX-512 C2 | AVX2 C | AVX2 C2 |
+|---|---|---|---|---|
+| 256³ | 1.18 (1.15) | **0.81** (1.27) | 1.06 (1.15) | 1.00 (1.13) |
+| 512³ | 1.24 (1.16) | **0.97** (1.28) | 1.03 (1.13) | **0.83** (1.19) |
+| 1024³ | 1.19 (1.14) | 1.25 (**1.41**) | 1.02 (1.02) | 1.12 (**1.36**) |
+| 100×200×50 | 1.05 | 1.06 | 1.11 | 1.09 |
+| 1024×{3,6,13}×1024 | 0.98–1.04 | 1.01–1.06 | 0.99–1.02 | 0.99–1.02 |
+
+Reading:
+- **Small M on x86 is bound by streaming B, not by the kernel.** At M ≤ 8 on cpu1 all three configs take the same time: 1×1024×1024 runs at 11.6 GFLOP/s, i.e. the 4 MB packed B streams at about 23 GB/s, which does not fit in the 1 MB L2. On cpu6 the 1024×1024 B (4 MB) fits in the 8 MB L3, and the ukr K-split shows (1.47× at M = 1, 1.34× at M = 2). With 4096×1024 (16 MB, not in L3) the gain drops to 1.12× / 1.05×. On the M4 the same B stayed in its large L2, so the tile-level gains carried through.
+- **Stage 1 on AVX-512 wins 1.14–1.24×** wherever the 16×16 tile is used (M = 9–16, 256³–1024³): the ukr 16×16 is better than IREE's. On AVX2 the 8×8 tile ties.
+- **Exact narrow tiles help when IREE pads a lot:** M = 9 on AVX-512 (IREE pads to 16) gains 1.25× over C and 1.5× over IREE; M = 3 on AVX2 gains 1.10–1.30×. AVX2 M = 9–12 gains 1.4–1.7×, because 6×16 pads 9–12 to 12 while IREE's 8×8 pads them to 16 and is also the weaker tile.
+- **Problem 1, padding from the large tile:** M = 16 on AVX-512 gets 12×32, so M is padded to 24 (1.5× the work), and loses 19–22% against C's 16×16. AVX2 M = 8 gets 6×16, padded to 12, and loses 16–18% against 8×8. The rule "n ≤ maxNarrow → narrow tile, else large tile" should compare padding: at M = 16 (AVX-512) and M = 8 (AVX2) the exact 16×16 / 8×8 tiles exist and do no padding.
+- **Problem 2, AVX2 6×8 at M = 6 is 8–9% slower than C's 8×8**, although 8×8 pads 2 rows. Not explained yet; check the 6×8 kernel's K-split (6 accumulators of 8 floats) at tile level.
+- **Problem 3, the large tiles lose on mid-size square matmuls with prepacked B,** but win with B as an argument: AVX-512 12×32 at 256³ is 0.69× of C prepacked but 1.10× with arg B; AVX2 6×16 at 512³ is 0.80× vs 1.06×. With arg B the timed part includes B's pack, so the mmt4d dispatch itself must be slower in the prepack build. That points at a difference in the compiled dispatch (for example how the constant packed B or the fused unpack is tiled), not at the kernel. Not explained yet; compare the dumped dispatches of both modes.
+- At 1024³ the large tiles win clearly: 1.25× (AVX-512) and 1.12× (AVX2) prepacked, 1.41× and 1.36× with arg B.
+
 Remaining stage 2 steps:
-1. **x86:** 6×16 (AVX2), 12×32 (AVX-512) and the exact narrow tiles, after x86 stage 1.
+1. **x86 fixes:** choose between the narrow tile and the large tile by padded work (problem 1); investigate AVX2 6×8 (problem 2) and the prepack mid-size regression (problem 3).
 2. **Repeated runs** (5 runs, as for the tile level) of the stage 2 sweep, plus the square sweep and the ResNet50 IM2ROW shapes, and the arg-B mode for the share of pack time.
 3. **Small matmuls:** decide whether 8×12 should only be used above some size (100×200×50 lost 10%).
 4. **Pack share:** measure the pack/unpack share with Tracy (`scripts/build_iree.sh -T`) for the new shapes, especially 3/5/6/7-row A packs and 12-wide B packs in arg-B mode.
