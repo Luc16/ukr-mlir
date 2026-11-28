@@ -446,7 +446,7 @@ Reading:
 How it is built (the same pattern as arm64):
 - **Kernels:** `gen_iree_ukr.sh -I avx2` generates 1–8×8 and 6×16; `-I avx512` generates 1–16×16 and 12×32 (52 `.ll` files in `arch/x86_64/ukr/`). The lowering is target-independent, so they were generated on the Mac.
 - **Wrapper and selector:** `arch/x86_64/mmt4d_x86_64_ukr.c`. AVX2 and AVX-512 share one bitcode, so `iree_uk_mmt4d_select_tile_func_x86_64_ukr` checks `iree_uk_cpu_x86_64_avx512_base` first, then `avx2_fma`. `mmt4d_x86_64_entry_point.c` calls it under `#ifdef IREE_UK_USE_UKR`; the CMake adds `ukernel_bitcode_x86_64_ukr.bc` as for arm64.
-- **Stage 2 tile choice** (`chooseUkrMatmulTile`): AVX-512: n ≤ 15 → n×16, else 12×32. AVX2+FMA: n ≤ 7 → n×8, else 6×16. Narrow N is transposed as before.
+- **Stage 2 tile choice** (`chooseUkrMatmulTile`): AVX-512: n ≤ 16 → n×16, else 12×32 (n = 16 changed from 12×32 to the exact 16×16 on 2026-11-28, problem 1; not yet rebuilt or measured). AVX2+FMA: n ≤ 8 → n×8, else 6×16 (n = 8 changed from 6×16 to 8×8 on 2026-11-28, same reason; not yet rebuilt or measured). Narrow N is transposed as before.
 - **Stage 1 tiles** are IREE's: AVX-512 1/2/4/8×16 for narrow M (M = 3 → 4×16, 5–8 → 8×16) and 16×16 otherwise; AVX2 1/2/4×8 for narrow M and 8×8 otherwise.
 
 Verified:
