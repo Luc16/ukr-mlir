@@ -18,6 +18,7 @@ FMA_UNITS=""
 FMA_LATENCY=""
 CPU="native"
 OUTPUT=""
+REUSE_LL=0
 BENCH_ARGS=()
 
 function usage() {
@@ -36,13 +37,18 @@ function usage() {
     echo "  -c <cpu>     Target CPU: -mcpu (arm64) or -march (x86-64) for clang," >&2
     echo "               -mcpu for llc (default: native)" >&2
     echo "  -o <file>    Also write the CSV to this file" >&2
+    echo "  -g           Reuse the kernels' .ll files already in the build directory" >&2
+    echo "               (generated on another host, e.g. one with transform-opt);" >&2
+    echo "               only run llc on them" >&2
     echo "  -h           Show help" >&2
     echo "Benchmark args (after --): --k=64,256,1024 --modes=hot,warm,cold --reps=15" >&2
     echo "  --sample-ms=20 --arena-mb=256 --check-only" >&2
+    echo "  --shapes=MxNxK,... (whole mmt4d problems, see iree_tile_bench.c)" >&2
+    echo "  --kernels=impl:M0xN0,... (only these kernels, e.g. iree:16x16,ukr:32x12)" >&2
     exit 1
 }
 
-while getopts "i:l:I:b:a:v:r:u:t:c:o:h" opt; do
+while getopts "i:l:I:b:a:v:r:u:t:c:o:gh" opt; do
     case $opt in
         i) IREE_SRC=$OPTARG ;;
         l) LLVM_DIR=$OPTARG ;;
@@ -55,6 +61,7 @@ while getopts "i:l:I:b:a:v:r:u:t:c:o:h" opt; do
         t) FMA_LATENCY=$OPTARG ;;
         c) CPU=$OPTARG ;;
         o) OUTPUT=$OPTARG ;;
+        g) REUSE_LL=1 ;;
         h) usage ;;
         *) usage ;;
     esac
@@ -71,7 +78,9 @@ if [[ -z "$ISA" ]]; then
 fi
 
 # Per-ISA machine model, IREE source and kernel shapes. The shapes must match
-# IREE_SHAPES / UKR_EXTRA_SHAPES / BLIS_M0,N0 in test/iree_tile_bench.c.
+# IREE_SHAPES / UKR_EXTRA_SHAPES / BLIS_M0,N0 in test/iree_tile_bench.c. A
+# trailing "c" (e.g. 32x12c) asks for a column-major kernel (vectors along M,
+# strided stores into the row-major tile), as in gen_iree_ukr.sh.
 case "$ISA" in
     neon)
         D_ARCH=firestorm; D_VEC=128; D_REGS=32; D_UNITS=4; D_LAT=4
@@ -81,13 +90,13 @@ case "$ISA" in
     avx2)
         D_ARCH=haswell; D_VEC=256; D_REGS=16; D_UNITS=2; D_LAT=4
         IREE_ARCH=x86_64; IREE_FILE=mmt4d_x86_64_avx2_fma.c; IREE_CFLAGS="-mavx2 -mfma -mf16c"
-        IREE_SHAPES="1x8 2x8 4x8 8x8"; EXTRA_SHAPES="6x16"; BLIS_SHAPE=8x8
+        IREE_SHAPES="1x8 2x8 4x8 8x8"; EXTRA_SHAPES="6x16 16x6c"; BLIS_SHAPE=8x8
         ISA_DEF="-DUKR_ISA_AVX2"; CPU_FLAG="-march" ;;
     avx512)
         D_ARCH=skx; D_VEC=512; D_REGS=32; D_UNITS=2; D_LAT=4
         IREE_ARCH=x86_64; IREE_FILE=mmt4d_x86_64_avx512_base.c
         IREE_CFLAGS="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512cd -mfma"
-        IREE_SHAPES="1x16 2x16 4x16 8x16 16x16"; EXTRA_SHAPES="12x32 14x32"; BLIS_SHAPE=16x16
+        IREE_SHAPES="1x16 2x16 4x16 8x16 16x16"; EXTRA_SHAPES="12x32 14x32 32x12c"; BLIS_SHAPE=16x16
         ISA_DEF="-DUKR_ISA_AVX512"; CPU_FLAG="-march" ;;
     *) echo "Unknown ISA: $ISA" >&2; usage ;;
 esac
@@ -131,7 +140,11 @@ source scripts/ukr_lower.sh
 generate_ukr () {
     local NAME=$1 MR=$2 NR=$3; shift 3
     local D="$BUILD_DIR/$NAME"
-    ukr_generate_ll $D $MR $NR "$@"
+    if [[ $REUSE_LL == 1 ]]; then
+        [[ -f $D.ll ]] || { echo "-g: $D.ll not found" >&2; exit 1; }
+    else
+        ukr_generate_ll $D $MR $NR "$@"
+    fi
     ${LLVM_BIN}llc -O3 -mcpu=$CPU -filetype=obj $D.ll -o $D.o
 }
 
@@ -139,11 +152,14 @@ echo ">> Generating ukr-mlir kernels" >&2
 UKR_OBJS=()
 # Current kernels: bare-pointer entry, K split chosen by the generator.
 for SHAPE in $IREE_SHAPES $EXTRA_SHAPES; do
+    UKR_LAYOUT=row
+    if [[ $SHAPE == *c ]]; then UKR_LAYOUT=col; SHAPE=${SHAPE%c}; fi
     MR=${SHAPE%x*}; NR=${SHAPE#*x}
     generate_ukr ukr_${SHAPE}_b0 $MR $NR --alpha=one --beta=zero --edges=false --entry=bare
     generate_ukr ukr_${SHAPE}_b1 $MR $NR --alpha=one --beta=one --edges=false --entry=bare
     UKR_OBJS+=("$BUILD_DIR/ukr_${SHAPE}_b0.o" "$BUILD_DIR/ukr_${SHAPE}_b1.o")
 done
+UKR_LAYOUT=row
 # v1 baseline: MLIR C interface, no K split (the first comparison).
 for SHAPE in $IREE_SHAPES; do
     MR=${SHAPE%x*}; NR=${SHAPE#*x}

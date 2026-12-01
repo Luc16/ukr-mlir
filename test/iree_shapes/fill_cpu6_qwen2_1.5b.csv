@@ -1,0 +1,3 @@
+# qwen2-1.5b shapes that hit the Slurm memory cap on sorgan-cpu6
+16384,8960,1536
+16384,1536,8960

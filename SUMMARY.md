@@ -1,4 +1,4 @@
-# ukr-mlir vs IREE: status and next steps (2026-11-21)
+# ukr-mlir vs IREE: status and next steps (2026-11-21, model results 2026-11-30)
 
 Branch `iree_compare`. The M4 and x86 tile-level work is committed (`adcab79`, `039de4b`). The background plan and Level-2 findings are in `plan.md`. This file covers what was built, the tile-level results on Apple M4 and on two x86 machines, and the next phase: ukr-mlir kernels inside a fork of IREE (section 5.A, set up in section 4.4). For how IREE compiles a matmul and where the fork changes it, see `docs/iree_overview.md`.
 
@@ -540,10 +540,47 @@ Reading:
 - **B as an argument:** the large tiles still win at 1024³ (AVX-512 1.41×, AVX2 1.36×). On the M4, C2 is 6–13% slower than C at M = 8–16 (8×12 vs 8×8 tile); this is probably the cost of packing B into the 12-wide layout on every call. Not verified.
 
 Remaining stage 2 steps:
-1. **x86 fixes:** choose between the narrow tile and the large tile by padded work (problem 1); investigate AVX2 6×8 (problem 2). Both wait until the set of kernels to offer IREE is decided. Problem 3 is solved (allocator).
+1. **x86 fixes:** problem 1 and the large-tile losses are solved (see "Model shapes and the tile fixes" below); problem 2 (AVX2 6×8) is not investigated. Problem 3 is solved (allocator).
 2. **Repeated runs** (5 runs, as for the tile level) of the stage 2 sweep, plus the square sweep and the ResNet50 IM2ROW shapes, and the arg-B mode for the share of pack time.
 3. **Small matmuls:** decide whether 8×12 should only be used above some size (100×200×50 lost 10%).
 4. **Pack share:** measure the pack/unpack share with Tracy (`scripts/build_iree.sh -T`) for the new shapes, especially 3/5/6/7-row A packs and 12-wide B packs in arg-B mode.
+
+**Model shapes and the tile fixes** (2026-11-30). Model shape files: `test/iree_shapes/{resnet50,qwen2_1.5b,qwen2.5_0.5b}.csv` (ResNet50 im2col batch 1, 20 layers; Qwen M = 1..16384 powers of 2, where the vocab projection M×151936×896 is about 93% of the work). All runs: B packed offline (`--prepack-b param`), f32, 1 thread, 1 run. CSVs `<model>_paramb_run_1.csv` (B, C, C2 before the fixes) and `<model>_paramb_c2fix_run_1.csv` (C2 after the fixes) in `results/iree_e2e/m4/` and `results/iree_e2e_x86/sorgan-cpu{1,6}/`. Plots `results/plots/iree_models_<model>.png` (`scripts/plot_iree_models.py --model <m>`; the old C2 is drawn gray). 16384×151936×896 is skipped for memory on the M4 and cpu6.
+
+- **M4 fix.** IREE calls the smaller of M and N "narrow" even when it is large, and then runs the mmt4d transposed. The 8×12 tile was swapped too, so A (the activations) was packed into 12-row tiles on every call. IREE's codegen pack for 12 rows is 5–6× slower than for 8 (512×256×1536: 206 → 1311 µs). Fix in `chooseUkrMatmulTile` (arm64): a 12×8 NEON kernel, no swap of the full tile, and 8×8 when N pads more than 5% to a multiple of 12 or when K < 128. Result: ResNet50 0.98–1.09× of B (was 0.52–0.93 on large-M layers), Qwen M ≥ 8 1.06–1.11×, M = 1–4 1.7–2.7× (K-split).
+- **Problem 1 solved:** AVX-512 n = 16 and AVX2 n = 8 keep the exact 16×16 / 8×8 tiles (AVX-512 M = 16: 0.92 → 1.19× of B; AVX2 M = 8: 0.84 → 1.02×).
+- **x86: column-major full tiles.** The old C2 tiles (12×32 AVX-512, 6×16 AVX2) mostly lost to C on the model shapes. New kernels 32×12 (AVX-512) and 16×6 (AVX2): vectors along M, broadcasts from the RHS, the same loads/FMA ratio. The generator writes IREE's row-major output tile element by element (`ukernel_c_strided`, `UKR_LAYOUT=col`, shape suffix `c` in `gen_iree_ukr.sh`). The full tile swaps, so the long side always lands on the smaller of M and N.
+- **Why 12×32 lost to 32×12 (tile level).** `iree_uk_mmt4d_using_tile_func` (`runtime/src/iree/builtins/ukernel/mmt4d.c:55`) re-reads every RHS panel once per row of LHS panels, i.e. ceil(M/M0) passes over B. With the same loop (`test/iree_tile_bench.c`, `--shapes`), AVX-512, K = 1536, GFLOP/s (`results/iree_tile_x86/c2tiles_sorgan-cpu1/`):
+
+  | case | 12×32 | 32×12 | ukr 16×16 |
+  |---|---:|---:|---:|
+  | hot (1 tile, L1) | 213.6 | 210.6 | 160.2 |
+  | warm 8×8 tiles | 137.8 | 191.3 | 150.1 |
+  | cold | 112.4 | 153.2 | 113.1 |
+  | whole 32×1536×1536 | 122.3 | 196.4 | 142.8 |
+  | whole 32×8960×1536 | 66.3 | 151.9 | 97.6 |
+
+  Same kernel speed in L1; the 32-wide RHS panels (196 KB at K = 1536) stop fitting in L2 in the inner loop. Caveat: in a compiled dispatch the order also depends on IREE's workgroup distribution (C at 32×8960 uses distribution [2, 1] and streams B once), so this is shown cleanly only at tile level. The column-major epilogue costs at short K: at K = 64, 32×12 runs at 144 vs 202 GFLOP/s for 12×32 (hot).
+- **Spills when IREE inlines the kernel.** IREE marks all ukernel bitcode `alwaysinline` (`compiler/plugins/target/LLVMCPU/builtins/UKernel.cpp`). Inlined into a dispatch that also has a partial-tile path (32×8960×1536: 8960 % 12 ≠ 0; 1024×896×4864), the 32×12 K loop had 92–94 stack loads/stores per 96 FMAs. The same `.ll` compiled standalone has none; the optimized IR still keeps the accumulators in registers, so it is the backend's register allocation. Fix: the fork skips `alwaysinline` for functions marked `noinline`, and `gen_iree_ukr.sh` marks the four stage-2 full tiles (32×12, 12×32, 16×6, 6×16) `noinline`. C's kernels stay inlined, so C is unchanged. After the fix no surveyed dispatch spills. The link to the partial tile is a correlation from two spilling shapes and one clean one; the mechanism was not traced further.
+- **Tile rules now (x86, `chooseUkrMatmulTile`):** short-K fallback to 16×16 / 8×8 for K < 256 (was 128); AVX2 picks among 16×6, its swap and 8×8 by padded volume (the swap must pad 1% less, 8×8 5% less), and uses 8×8 when the mmt4d is transposed with the 6 side on M and min(M, N) < 256 (IREE's 6-row pack of A is 3–4× slower than the 8-row one); AVX-512 keeps the padding fallbacks of the first version.
+- **Subset check** (`test/iree_shapes/x86_check.csv`, 17 shapes, 2 runs, `results/iree_e2e_x86/x86check2_sorgan-cpu{1,6}/`, table `tmp/c2probe/check2.py`): no shape below C (lowest C2/C 0.99). Before the spill fix: AVX-512 32×8960×1536 1.00× of B and 1024×896×4864 0.89×; after: 1.45× and 1.50×. AVX-512 large M (16384×1536×1536, 2048×8960×1536) 1.68–1.77× (was 1.13–1.22×).
+
+Whole-model speedup over B (sum of the shape times), new C2 / C in brackets:
+
+| model | node | C | old C2 | **new C2** | min C2/C over shapes |
+|---|---|---:|---:|---:|---:|
+| ResNet50 | AVX-512 (cpu1) | 1.19 | 1.10 | **1.25** (1.05) | 0.96 |
+| ResNet50 | AVX2 (cpu6) | 1.05 | **1.21** | 1.15 (1.09) | 0.97 |
+| Qwen2-1.5B | AVX-512 | 1.12 | 0.92 | **1.42** (1.27) | 0.92 |
+| Qwen2-1.5B | AVX2 | 1.04 | 1.04 | **1.39** (1.34) | 0.99 |
+| Qwen2.5-0.5B | AVX-512 | 1.17 | 0.96 | **1.47** (1.26) | 0.98 |
+| Qwen2.5-0.5B | AVX2 (no M = 16384 vocab) | 1.04 | 0.93 | **1.39** (1.34) | 0.99 |
+
+Caveats:
+- **AVX2 ResNet50 is worse than the old 6×16 tile** (1.15 vs 1.21× whole model). The loss is on the transposed small-N layers: 784×128×1152 1.05 vs 1.31×, 3136×64×576 1.00 vs 1.14×, 784×128×512 1.05 vs 1.24×. The new rule sends them to 8×8; the old C2 put 16 rows on M (A packed 16 rows, mmt4d 6×16). Likely fix, not tested: when transposed and min(M, N) < 256, try that orientation (N = 64 → 66, 128 → 132, about 3% padding) before 8×8.
+- **AVX-512: 12 rows on a small M would pad less.** The old 12×32 is still better on 49×2048×512 (1.63 vs 1.48× of B), 49×2048×1024 (1.70 vs 1.58×) and 196×1024×256 (1.46 vs 1.23×). A least-padding choice among 12×32, 32×12 and 16×16, as on AVX2, is left for later. AVX-512 ResNet layers with N < M (3136×64×576, 784×128×1152) gain only 1.02–1.05× over C: the 12-row pack of A takes most of the mmt4d gain (pack 1.26–1.46× slower than the 16-row one in the dispatch probe).
+- **Qwen2-1.5B on cpu1, M ≤ 16 with the 8960×1536 / 1536×8960 weights: 0.92–0.97 of C.** At these M, C2 uses the same n×16 kernel as C, so this is not the tile choice; most likely run-to-run variation in a memory-bound case (C and C2 come from different jobs, 1 run each). The same M on Qwen2.5 and on cpu6 is 0.98–1.00. Not verified with repeated runs.
+- All model results are 1 run. The short-K fallback means 12544×64×147 and 3136×256×64 equal C by design; at K = 147 the column-major tiles have no kernel-level gain either.
 
 **After stage 2: evaluate prefetching in the micro-kernels.**
 - **Today neither side prefetches inside the tile function.** IREE's tile functions have no prefetches. The only ones are three hints per row of tiles in the shared outer loop, `iree_uk_mmt4d_using_tile_func` (`runtime/src/iree/builtins/ukernel/mmt4d.c:87-91`): output row to L3, then the LHS panel and the first RHS panel to L1. Both configs B and C use this same loop, so the comparison is fair. The ukr generator has K-loop prefetch code, but it is commented out (`lib/Ukernel.cpp:196`, `:250-254`).

@@ -14,6 +14,12 @@
 // M0 x N0 row-major. IREE's ACCUMULATE flag maps to the ukr-mlir beta = 1
 // kernel, no flag to the beta = 0 kernel.
 //
+// --shapes=MxNxK,... runs whole mmt4d problems instead (mode "shape"): each
+// kernel covers M x N with ceil(M/M0) x ceil(N/N0) tiles (padding included) in
+// the same outer loop, beta = 0 (IREE fuses the fill). GFLOP/s are useful
+// flops, 2*M*N*K / time, so padding counts against a tile. M and N are the
+// mmt4d's: for a matmul IREE runs transposed (N < M), pass N x M x K.
+//
 // Build and run through scripts/iree_tile_bench.sh. Results go to stdout as CSV.
 
 #define _GNU_SOURCE
@@ -43,7 +49,7 @@
 #define ISA_NAME "AVX-512"
 #define IREE_SUFFIX x86_64_avx512_base
 #define IREE_SHAPES(X) X(1, 16) X(2, 16) X(4, 16) X(8, 16) X(16, 16)
-#define UKR_EXTRA_SHAPES(X) X(12, 32) X(14, 32)
+#define UKR_EXTRA_SHAPES(X) X(12, 32) X(14, 32) X(32, 12)
 #define BLIS_M0 16
 #define BLIS_N0 16
 #elif defined(UKR_ISA_AVX2)
@@ -51,7 +57,7 @@
 #define ISA_NAME "AVX2"
 #define IREE_SUFFIX x86_64_avx2_fma
 #define IREE_SHAPES(X) X(1, 8) X(2, 8) X(4, 8) X(8, 8)
-#define UKR_EXTRA_SHAPES(X) X(6, 16)
+#define UKR_EXTRA_SHAPES(X) X(6, 16) X(16, 6)
 #define BLIS_M0 8
 #define BLIS_N0 8
 #elif defined(__aarch64__)
@@ -374,7 +380,8 @@ static double time_calls(run_t *r, const bench_mode_t *m, int K, int acc,
 static void usage(const char *argv0) {
   fprintf(stderr,
           "Usage: %s [--k=64,256,1024] [--modes=hot,warm,cold] [--reps=15]\n"
-          "          [--sample-ms=20] [--arena-mb=256] [--check-only]\n",
+          "          [--sample-ms=20] [--arena-mb=256] [--check-only]\n"
+          "          [--shapes=MxNxK,...] [--kernels=impl:M0xN0,...]\n",
           argv0);
   exit(1);
 }
@@ -389,10 +396,88 @@ static int parse_list(const char *s, int *out, int max) {
   return n;
 }
 
+// --kernels filter: comma-separated impl:M0xN0, e.g. "iree:16x16,ukr:32x12".
+static int kernel_selected(const kernel_t *k, const char *list) {
+  if (!list) return 1;
+  char name[64];
+  snprintf(name, sizeof name, "%s:%dx%d", k->impl, k->M0, k->N0);
+  size_t n = strlen(name);
+  for (const char *p = list; (p = strstr(p, name)); p += n)
+    if ((p == list || p[-1] == ',') && (p[n] == ',' || p[n] == 0)) return 1;
+  return 0;
+}
+
+// Whole-problem mode: see the header comment.
+static void run_shapes(const char *shapes, const int *sel, int nsel, int reps,
+                       int warmup_reps, double sample_ms, double peak) {
+  const char *s = shapes;
+  while (*s) {
+    long M = 0, N = 0, K = 0;
+    if (sscanf(s, "%ldx%ldx%ld", &M, &N, &K) != 3) {
+      fprintf(stderr, "bad shape: %s\n", s);
+      exit(1);
+    }
+    char mode[64];
+    snprintf(mode, sizeof mode, "%ldx%ldx%ld", M, N, K);
+    iree_uk_mmt4d_params_t params[NUM_KERNELS];
+    float *bufs[NUM_KERNELS];
+    long calls[NUM_KERNELS];
+    double *samples[NUM_KERNELS];
+    for (int si = 0; si < nsel; si++) {
+      const kernel_t *k = &kKernels[sel[si]];
+      int M1 = (int)((M + k->M0 - 1) / k->M0), N1 = (int)((N + k->N0 - 1) / k->N0);
+      size_t nl = (size_t)M1 * K * k->M0, nr = (size_t)N1 * K * k->N0,
+             no = (size_t)M1 * N1 * k->M0 * k->N0;
+      size_t nl_al = (nl + 15) & ~(size_t)15, nr_al = (nr + 15) & ~(size_t)15;
+      float *b = aligned_alloc(64, ((nl_al + nr_al + no + 15) & ~(size_t)15) * sizeof(float));
+      for (size_t i = 0; i < nl_al + nr_al + no; i++) b[i] = (float)((int)(i % 7) - 3) * 0.125f;
+      bufs[si] = b;
+      params[si] = make_params(k, M1, N1, (int)K, 0, b, b + nl_al, b + nl_al + nr_al);
+      long c = 1;
+      double t;
+      for (;;) {
+        double t0 = now_ns();
+        for (long i = 0; i < c; i++) run_mmt4d(&params[si], k->fn);
+        t = now_ns() - t0;
+        if (t >= sample_ms * 1e6 / 4) break;
+        c *= 2;
+      }
+      calls[si] = (long)(c * sample_ms * 1e6 / t) + 1;
+      samples[si] = malloc(sizeof(double) * reps);
+    }
+    double flops = 2.0 * M * N * K;
+    for (int r = -warmup_reps; r < reps; r++)
+      for (int si = 0; si < nsel; si++) {
+        const kernel_t *k = &kKernels[sel[si]];
+        double t0 = now_ns();
+        for (long i = 0; i < calls[si]; i++) run_mmt4d(&params[si], k->fn);
+        double t = now_ns() - t0;
+        if (r >= 0) samples[si][r] = flops * calls[si] / t;
+      }
+    for (int si = 0; si < nsel; si++) {
+      const kernel_t *k = &kKernels[sel[si]];
+      double *v = samples[si], dev[256];
+      qsort(v, reps, sizeof(double), cmp_double);
+      double med = v[reps / 2];
+      for (int r = 0; r < reps && r < 256; r++) dev[r] = fabs(v[r] - med);
+      qsort(dev, reps < 256 ? reps : 256, sizeof(double), cmp_double);
+      printf("%s,%d,%d,%ld,0,%s,%ld,%ld,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f\n", k->impl,
+             k->M0, k->N0, K, mode, (long)params[si].M, (long)params[si].N, med,
+             v[0], v[reps - 1], 100.0 * dev[reps / 2] / med, 100.0 * med / peak, peak);
+      fflush(stdout);
+      free(samples[si]);
+      free(bufs[si]);
+    }
+    while (*s && *s != ',') s++;
+    if (*s == ',') s++;
+  }
+}
+
 int main(int argc, char **argv) {
   int ks[16] = {64, 256, 1024}, nk = 3;
   const char *modes = "hot,warm,cold";
   int reps = 15, warmup_reps = 2, check_only = 0;
+  const char *shapes = NULL, *kernels = NULL;
   double sample_ms = 20;
   size_t arena_mb = 256;
   for (int i = 1; i < argc; i++) {
@@ -402,6 +487,8 @@ int main(int argc, char **argv) {
     else if (!strncmp(argv[i], "--sample-ms=", 12)) sample_ms = atof(argv[i] + 12);
     else if (!strncmp(argv[i], "--arena-mb=", 11)) arena_mb = atol(argv[i] + 11);
     else if (!strcmp(argv[i], "--check-only")) check_only = 1;
+    else if (!strncmp(argv[i], "--shapes=", 9)) shapes = argv[i] + 9;
+    else if (!strncmp(argv[i], "--kernels=", 10)) kernels = argv[i] + 10;
     else usage(argv[0]);
   }
 
@@ -445,12 +532,24 @@ int main(int argc, char **argv) {
   double peak = measure_peak_gflops(0.5);
   fprintf(stderr, "measured %s f32 FMA peak: %.1f GFLOP/s\n", ISA_NAME, peak);
 
+  int sel[NUM_KERNELS], nsel = 0;
+  for (int i = 0; i < NUM_KERNELS; i++)
+    if (kernel_selected(&kKernels[i], kernels)) sel[nsel++] = i;
+  if (!nsel) {
+    fprintf(stderr, "--kernels matched no kernel\n");
+    return 1;
+  }
+
   g_arena_n = arena_mb << 18;
   g_arena = aligned_alloc(64, g_arena_n * sizeof(float));
   for (size_t i = 0; i < g_arena_n; i++) g_arena[i] = (float)((int)(i % 7) - 3) * 0.125f;
 
   printf("impl,M0,N0,K,accumulate,mode,M1,N1,median_gflops,min_gflops,"
          "max_gflops,mad_pct,peak_pct,peak_gflops\n");
+  if (shapes) {
+    run_shapes(shapes, sel, nsel, reps, warmup_reps, sample_ms, peak);
+    return 0;
+  }
 
   run_t runs[NUM_KERNELS];
   for (size_t mi = 0; mi < sizeof(kModes) / sizeof(kModes[0]); mi++) {
@@ -460,9 +559,9 @@ int main(int argc, char **argv) {
       int K = ks[ki];
       for (int acc = 0; acc <= 1; acc++) {
         // Calibrate each kernel so one sample takes about sample_ms.
-        for (int i = 0; i < NUM_KERNELS; i++) {
+        for (int i = 0; i < nsel; i++) {
           run_t *r = &runs[i];
-          r->k = &kKernels[i];
+          r->k = &kKernels[sel[i]];
           r->lhs_n = (size_t)m->M1 * K * r->k->M0;
           r->rhs_n = (size_t)m->N1 * K * r->k->N0;
           r->out_n = (size_t)m->M1 * m->N1 * r->k->M0 * r->k->N0;
@@ -479,14 +578,14 @@ int main(int argc, char **argv) {
         // Round-robin samples so clock or thermal drift hits every kernel alike.
         int next[NUM_KERNELS] = {0};
         for (int s = -warmup_reps; s < reps; s++)
-          for (int i = 0; i < NUM_KERNELS; i++) {
+          for (int i = 0; i < nsel; i++) {
             run_t *r = &runs[i];
             double t = time_calls(r, m, K, acc, r->calls_per_sample, &next[i]);
             double flops = 2.0 * r->k->M0 * r->k->N0 * K * m->M1 * m->N1 *
                            r->calls_per_sample;
             if (s >= 0) r->samples[s] = flops / t;
           }
-        for (int i = 0; i < NUM_KERNELS; i++) {
+        for (int i = 0; i < nsel; i++) {
           run_t *r = &runs[i];
           double *v = r->samples, dev[256];
           qsort(v, reps, sizeof(double), cmp_double);

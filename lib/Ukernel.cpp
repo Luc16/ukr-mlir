@@ -99,6 +99,11 @@ enum class ScalarKind { Dynamic, Zero, One };
 struct EpilogueConfig {
   ScalarKind alpha = ScalarKind::Dynamic;
   ScalarKind beta = ScalarKind::Dynamic;
+  // Column-major kernels only: C is read and written element by element at
+  // m * rsc + n * csc, so the accumulators (vectors along M) can go to a
+  // row-major tile (IREE's mmt4d output, --entry=bare). Otherwise the
+  // column-major epilogue assumes rsc == 1 and stores whole vectors.
+  bool stridedC = false;
 };
 
 UKernelInfo findUkernelDimensions(uint8_t aBitWidth, ArchInfo archInfo) {
@@ -380,6 +385,34 @@ void generateVectorUkernel(OpBuilder &rewriter, Location loc, Value A, Value B, 
   Value betaBCast = (epilogue.beta == ScalarKind::Dynamic) ? vector::BroadcastOp::create(rewriter, loc, outVecTy, beta).getResult() : Value();
   bool isIntOut = isa<IntegerType>(outType);
 
+  // Element-wise access for a column-major kernel writing a strided C tile:
+  // vector j of column i holds C[j*vecLen + e][i], e < vecLen.
+  bool stridedC = !isRowMajor && epilogue.stridedC;
+  auto elemOffsets = [&](int i, int j) {
+    SmallVector<Value> offs;
+    Value iIdx = arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(i));
+    Value colOff = arith::MulIOp::create(rewriter, loc, iIdx, blisParams.csc);
+    for (uint32_t e = 0; e < vecLen; ++e) {
+      Value mIdx = arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(j * vecLen + e));
+      Value rowOff = arith::MulIOp::create(rewriter, loc, mIdx, blisParams.rsc);
+      offs.push_back(arith::AddIOp::create(rewriter, loc, rowOff, colOff));
+    }
+    return offs;
+  };
+  auto readCStrided = [&](int i, int j) -> Value {
+    SmallVector<Value> elems;
+    for (Value off : elemOffsets(i, j))
+      elems.push_back(memref::LoadOp::create(rewriter, loc, C, ValueRange{off}));
+    return vector::FromElementsOp::create(rewriter, loc, outVecTy, elems);
+  };
+  auto writeCStrided = [&](Value res, int i, int j) {
+    SmallVector<Value> offs = elemOffsets(i, j);
+    for (uint32_t e = 0; e < vecLen; ++e) {
+      Value v = vector::ExtractOp::create(rewriter, loc, res, ArrayRef<int64_t>{(int64_t)e});
+      memref::StoreOp::create(rewriter, loc, v, C, ValueRange{offs[e]});
+    }
+  };
+
   auto readC = [&](Value cOffset, int j) -> Value {
     if (isEdge)
       return vector::TransferReadOp::create(rewriter, loc, outVecTy, C, ValueRange{cOffset}, mapAttr1D, outZeroVal, masks[j], inBoundsAttrFlat);
@@ -397,7 +430,8 @@ void generateVectorUkernel(OpBuilder &rewriter, Location loc, Value A, Value B, 
   auto scaleAndStore = [&](Value cOffset, int i, int j, ScalarKind betaKind) {
     Value res = finalAccs[i*vecsPerLoop + j];
     bool alphaOne = epilogue.alpha == ScalarKind::One;
-    Value c = (betaKind == ScalarKind::Zero) ? Value() : readC(cOffset, j);
+    Value c = (betaKind == ScalarKind::Zero) ? Value()
+              : stridedC ? readCStrided(i, j) : readC(cOffset, j);
 
     if (isIntOut) {
       if (!alphaOne) res = arith::MulIOp::create(rewriter, loc, alphaBCast, res);
@@ -417,7 +451,10 @@ void generateVectorUkernel(OpBuilder &rewriter, Location loc, Value A, Value B, 
       }
     }
 
-    writeC(res, cOffset, j);
+    if (stridedC)
+      writeCStrided(res, i, j);
+    else
+      writeC(res, cOffset, j);
   };
 
   auto emitEpilogue = [&](ScalarKind betaKind) {
@@ -533,6 +570,12 @@ LogicalResult generateBLISUkernel(func::FuncOp blisFunc, OpBuilder &rewriter, Ar
   bool isRowMajor = true;
   if (auto layoutAttr = blisFunc->getAttrOfType<StringAttr>("ukernel_layout")) {
     if (layoutAttr.getValue() == "col") isRowMajor = false;
+  }
+  if (auto stridedAttr = blisFunc->getAttrOfType<BoolAttr>("ukernel_c_strided"))
+    epilogue.stridedC = stridedAttr.getValue();
+  if (epilogue.stridedC && useEdges) {
+    emitError(loc) << "Error: ukernel_c_strided needs ukernel_edges = false.";
+    return failure();
   }
 
 

@@ -1,0 +1,23 @@
+# Preliminary check of the x86 column-major tiles (32x12 / 16x6): shapes where the old C2 lost or won.
+# small M, large B (old C2: 3 passes over B)
+32,8960,1536
+64,1536,1536
+256,1536,1536
+# large M (old C2 lost on AVX-512)
+2048,8960,1536
+16384,1536,1536
+16384,256,1536
+1024,896,4864
+# ResNet50: N < M (transposed, A packed 12 / 6 rows), small N
+3136,64,576
+784,128,1152
+12544,64,147
+3136,256,64
+# controls where old C2 won or tied
+49,2048,1024
+196,1024,512
+16,1536,1536
+9,1024,1024
+# AVX2 zigzag
+32,1536,1536
+128,1536,1536

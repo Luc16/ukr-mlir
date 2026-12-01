@@ -1,6 +1,6 @@
-node: sorgan-cpu1  isa: avx512  pin cpu: 0  date: 2026-11-27T14:46:41+00:00
-ukr-mlir: 796d670-dirty
-iree: 8e51263745-dirty
+node: sorgan-cpu1  isa: avx512  pin cpu: 0  date: 2026-11-30T12:56:59+00:00
+ukr-mlir: 0501e52-dirty
+iree: 7fea954ad6
 iree-compile: IREE (https://iree.dev):
 governor: performance
 no_turbo: 0

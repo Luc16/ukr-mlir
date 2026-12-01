@@ -1,0 +1,2 @@
+# qwen2.5-0.5b vocab shape that hit the Slurm memory cap on sorgan-cpu1
+16384,151936,896

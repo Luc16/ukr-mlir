@@ -73,6 +73,9 @@ if elem_type != out_type:
 # descriptors and calls the kernel; with -inline before lowering, the kernel is
 # inlined and the descriptors fold away, leaving plain pointer arithmetic.
 bare_entry = ""
+# The bare entry's output tile is row-major; a column-major kernel then needs
+# the strided (element-wise) C epilogue.
+c_strided_attr = ", ukernel_c_strided = true" if opts["entry"] == "bare" and layout == "col" else ""
 if opts["entry"] == "bare":
     desc2 = "!llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>"
     desc1 = "!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
@@ -135,7 +138,7 @@ module {{
     %c_mem: memref<?x{out_type}>,
     %rs_c: index, %cs_c: index,
     %data: !llvm.ptr, %cntx: !llvm.ptr
-  ) attributes {{llvm.emit_c_interface, ukernel_layout = "{layout}", ukernel_alpha = "{opts['alpha']}", ukernel_beta = "{opts['beta']}", ukernel_edges = {opts['edges']}{k_split_attr}}} {{
+  ) attributes {{llvm.emit_c_interface, ukernel_layout = "{layout}", ukernel_alpha = "{opts['alpha']}", ukernel_beta = "{opts['beta']}", ukernel_edges = {opts['edges']}{k_split_attr}{c_strided_attr}}} {{
 
     %alpha = memref.load %alpha_mem[] : memref<{out_type}>
     %beta  = memref.load %beta_mem[]  : memref<{out_type}>
